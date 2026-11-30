@@ -131,7 +131,7 @@ def _verify(
         output = report.describe()
     # A terminal that cannot show a claim's characters gets them escaped,
     # not an encoding error.
-    encoding = sys.stdout.encoding or "utf-8"
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     sys.stdout.write(
         (output + "\n").encode(encoding, "backslashreplace").decode(encoding)
     )

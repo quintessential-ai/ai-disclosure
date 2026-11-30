@@ -62,6 +62,26 @@ def test_json_report(
     assert json.loads(capsys.readouterr().out)["verdict"] == "verified"
 
 
+def test_an_output_stream_without_an_encoding_attribute_is_written_as_utf8(
+    eml: Path, jwks_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Sink:
+        def __init__(self) -> None:
+            self.text = ""
+
+        def write(self, text: str) -> int:
+            self.text += text
+            return len(text)
+
+    sink = Sink()
+    monkeypatch.setattr(cli.sys, "stdout", sink)
+
+    status = cli.main([str(eml), "--jwks", str(jwks_file)])
+
+    assert status == cli.EXIT_VERIFIED
+    assert "Verdict: verified" in sink.text
+
+
 def test_offline_without_a_key_set_reads_as_marked_but_unverified(
     eml: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
