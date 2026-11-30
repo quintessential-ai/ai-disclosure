@@ -122,6 +122,28 @@ URL_SCHEMES: dict[tuple[str, str], frozenset[str]] = {
     ("img", "src"): frozenset({"https"}),
 }
 _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
+# The digest covers no attribute value but href, title, src and alt, so any
+# other value that could hold free text would carry unmarked content. Every listed attribute without a check of its
+# own must match its grammar whole, as written: no surrounding whitespace.
+# re.ASCII keeps IGNORECASE from folding non-ASCII letters (U+017F, U+212A).
+_COUNT = re.compile(r"[0-9]{1,5}", re.ASCII)
+VALUE_GRAMMARS: dict[str, re.Pattern[str]] = {
+    "lang": re.compile(r"(?:[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)?", re.ASCII),
+    "border": _COUNT,
+    "cellpadding": _COUNT,
+    "cellspacing": _COUNT,
+    "colspan": _COUNT,
+    "rowspan": _COUNT,
+    "width": re.compile(
+        r"[0-9]{1,5}(?:\.[0-9]{1,5})?(?:%|px)?", re.ASCII | re.IGNORECASE
+    ),
+    "align": re.compile(r"left|center|right|justify|char", re.ASCII | re.IGNORECASE),
+    "valign": re.compile(r"top|middle|bottom|baseline", re.ASCII | re.IGNORECASE),
+}
+MAX_LANG_LENGTH = 64
+# An ignored attribute stays out of the digest only while its value fits:
+# Safe Links writes a URL and a base64 or base64url hash, never free text.
+_SHASH = re.compile(r"[A-Za-z0-9+/=_-]{1,512}", re.ASCII)
 
 # Elements whose content a browser never renders as text. Matched by local
 # name in any namespace. Each is also a violation; this only decides what
@@ -258,8 +280,13 @@ class _Tokenizer(HTMLTokenizer):
             token = self.currentToken
             if token is not None and token is not finished:
                 tree.charge(_building_length(token))
-            while self.stream.errors:
-                yield {"type": _PARSE_ERROR, "data": self.stream.errors.pop(0)}
+            # Taken whole: popping a list from the front is linear per pop, so
+            # a run of invalid code points made the parse quadratic.
+            if self.stream.errors:
+                errors = self.stream.errors[:]
+                self.stream.errors.clear()
+                for error in errors:
+                    yield {"type": _PARSE_ERROR, "data": error}
             while self.tokenQueue:
                 queued = self.tokenQueue.popleft()
                 if queued is token:
@@ -357,7 +384,10 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
     # On the root or the body, a direction applies to the whole message.
     if tag in ("html", "body") and name == "dir":
         return _ascii_folded(value) == "ltr"
-    return True
+    if name == "lang" and len(value) > MAX_LANG_LENGTH:
+        return False
+    grammar = VALUE_GRAMMARS.get(name)
+    return grammar is None or grammar.fullmatch(value) is not None
 
 
 def _content_allowed(value: str) -> bool:
@@ -437,6 +467,13 @@ def label_encoding(label: str) -> Literal["utf-8", "windows-1252"] | None:
     if folded in _WINDOWS_1252_LABELS:
         return "windows-1252"
     return None
+
+
+def ignored_value_fits(name: str, value: str) -> bool:
+    """True when an ignored Safe Links attribute holds what Safe Links writes."""
+    if name == "originalsrc":
+        return _scheme_allowed(value, URL_SCHEMES[("a", "href")])
+    return _SHASH.fullmatch(value) is not None
 
 
 def _scheme_allowed(value: str, schemes: frozenset[str]) -> bool:
@@ -1003,7 +1040,11 @@ class _Walker:
             self._violation(f"{local}[{CONTENT_ATTR}]")
         ignored = IGNORED_ATTRIBUTES.get(local, frozenset())
         for name, value in attributes.items():
-            if name == CONTENT_ATTR or name in ignored:
+            if name == CONTENT_ATTR:
+                continue
+            if name in ignored:
+                if not ignored_value_fits(name, value):
+                    self._violation(f"{local}[{name}]")
                 continue
             if container or not attribute_allowed(local, name, value):
                 self._violation(f"{local}[{name}]")

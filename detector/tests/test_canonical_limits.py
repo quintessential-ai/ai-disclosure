@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from typing import Any
 
 import pytest
@@ -193,3 +194,15 @@ def test_many_markers_naming_one_large_region_hash_it_once(
 
     assert len(report.findings) == 127
     assert len(hashed) == 1
+
+
+def test_a_run_of_invalid_code_points_parses_in_linear_time() -> None:
+    # Each invalid code point is one parse error; taking them one at a time
+    # from the front of a list made this 40 s at 800k. The bound is generous
+    # (it parses in well under a second); it fails only on quadratic work.
+    document = "<html><body>" + "\x01" * 800_000
+
+    started = time.perf_counter()
+    canonical.scan_html(document)
+
+    assert time.perf_counter() - started < 10.0

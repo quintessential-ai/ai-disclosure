@@ -216,20 +216,27 @@ other element in `head`.
 
 **Attributes.** Any attribute not listed is a violation, including `style`,
 `class`, `id`, `hidden`, `srcset`, `srcdoc`, `background`, event handlers
-(`on…`), `data-…` and `aria-…`:
+(`on…`), `data-…` and `aria-…`. A listed attribute whose value does not fit
+its row is a violation too: the digest covers the values of `href`, `title`,
+`src` and `alt` only, so no other value may hold free text. A value is matched
+whole after character references are decoded, so surrounding whitespace does
+not fit.
 
 | Element | Attributes |
 | --- | --- |
-| any | `lang` |
+| any | `lang`, empty or `[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*`, at most 64 characters |
 | `html`, `body` | `dir`, only with the value `ltr` (ASCII case-insensitive). Nowhere else: on a `span`, `dir` isolates digit groups and shows them in reverse order ("2000 3000" as "3000 2000") without adding a character |
 | `a` | `href`, `title` |
 | `img` | `src`, `alt` (no size: a zero size hides a signed image) |
-| `table` | `border`, `cellpadding`, `cellspacing`, `width` |
-| `td`, `th` | `colspan`, `rowspan`, `align`, `valign`, `width` |
+| `table` | `border`, `cellpadding`, `cellspacing`, each 1–5 ASCII digits; `width`, 1–5 ASCII digits, optionally `.` and 1–5 more, then optionally `%` or `px` (ASCII case-insensitive) |
+| `td`, `th` | `colspan`, `rowspan`, each 1–5 ASCII digits; `width` as on `table`; `align`, one of `left`, `center`, `right`, `justify`, `char`; `valign`, one of `top`, `middle`, `bottom`, `baseline`. `align` and `valign` are ASCII case-insensitive |
 | `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with exactly one, holding such a label, and only when every parameter name is ASCII; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. Declarations in the document, `charset` and `content` alike, that name different encodings are a violation, `#conflicting-charset`. A `charset` or `content` value written with a character reference (any `&` in the markup as written) is a violation. |
 
-`originalsrc` and `shash` on `a` are ignored: never a violation, and not part
-of the digest.
+`originalsrc` and `shash` on `a` are ignored while their values fit what Safe
+Links writes: `originalsrc` passes the same check as `href`, and `shash` is 1–512
+characters of `A`–`Z`, `a`–`z`, `0`–`9`, `+`, `/`, `=`, `_` and `-`. An ignored
+value is not part of the digest and never a violation. One that does not fit
+is a violation, `a[originalsrc]` or `a[shash]`.
 
 **Reading the bytes.** A bare HTML file, or an email's HTML part after its
 transfer encoding is undone, is decoded once, by the first of: a byte order

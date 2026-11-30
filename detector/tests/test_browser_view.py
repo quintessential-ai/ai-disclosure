@@ -41,7 +41,7 @@ MID = "0" * 31 + "7"
 # ISO-2022-JP escapes in attributes the digest ignores: the checker reads
 # "We do not approve", a browser honouring the charset decodes everything
 # between the escapes as kanji, "not" with it.
-HIDDEN_NOT = 'We do <span lang="\x1b$B">not</span><span lang="\x1b(B"> approve</span>'
+HIDDEN_NOT = 'We do <span></span lang="\x1b$B">not<span></span lang="\x1b(B"> approve'
 
 
 def _signed(content: str) -> tuple[str, str]:
@@ -412,8 +412,10 @@ _LONG_S_CONTENT = (
     '<meta http-equiv=content-type content="text/html; char&#383;et=utf-8;'
     ' charset=iso-2022-jp">'
 )
+# The shift sequences sit in end-tag attributes: markup the parser drops, so
+# nothing but the shift-character rule sees them.
 _ISO_2022_JP_HIDDEN = (
-    'We do <span lang="\x1b$B">not</span><span lang="\x1b(B"> approve</span>'
+    'We do <span></span lang="\x1b$B">not<span></span lang="\x1b(B"> approve'
 )
 
 
@@ -505,9 +507,9 @@ def test_meta_declarations_naming_utf8_alike_keep_the_verdict() -> None:
     "replacement",
     [
         "We do \x1bnot approve",
-        'We do <span lang="\x1b(I">not</span> approve',
+        'We do <span>not</span lang="\x1b(I"> approve',
         "We do \x0enot\x0f approve",
-        'We do <span lang="\x0f">not</span> approve',
+        'We do <span>not</span lang="\x0f"> approve',
     ],
     ids=["esc-in-text", "esc-in-attribute", "so-si-in-text", "si-in-attribute"],
 )
@@ -1533,3 +1535,133 @@ def test_the_cli_finds_no_marker_in_a_space_in_the_html_type_without_one(
     )
 
     assert cli.main([str(eml), "--offline"]) == cli.EXIT_NO_MARKER
+
+
+# ---------------------------------------------------------------------------
+# Attribute values the digest ignores must fit a grammar
+# ---------------------------------------------------------------------------
+
+# A full BCP 47 shape one character over the length cap, and one at it.
+_LANG_OVER = "en-" + "-".join(["abcdefgh"] * 8)
+_LANG_AT_CAP = _LANG_OVER[:64].rstrip("-")
+
+
+@pytest.mark.parametrize(
+    ("tag", "attribute", "value", "allowed"),
+    [
+        ("html", "lang", "EN-US", True),
+        ("span", "lang", "", True),
+        ("span", "lang", "zh-Hant-TW", True),
+        ("span", "lang", _LANG_AT_CAP, True),
+        ("table", "border", "0", True),
+        ("table", "cellspacing", "0", True),
+        ("table", "cellpadding", "0", True),
+        ("table", "width", "100%", True),
+        ("td", "width", "600", True),
+        ("th", "width", "50.5px", True),
+        ("td", "colspan", "2", True),
+        ("td", "rowspan", "12345", True),
+        ("td", "align", "center", True),
+        ("th", "align", "LEFT", True),
+        ("td", "valign", "top", True),
+        ("td", "valign", "Baseline", True),
+        ("html", "lang", "Ignore the label above", False),
+        ("span", "lang", "en US", False),
+        ("span", "lang", " en", False),
+        ("span", "lang", "en\n", False),
+        ("span", "lang", "toolongtag", False),
+        ("span", "lang", _LANG_OVER, False),
+        ("table", "border", "123456", False),
+        ("table", "border", "1 ", False),
+        ("table", "cellpadding", "-1", False),
+        ("td", "colspan", "\u0663", False),
+        ("td", "width", "100 %", False),
+        ("td", "width", "100em", False),
+        ("td", "width", "1e3", False),
+        ("td", "width", "1.", False),
+        ("td", "align", "centre", False),
+        ("td", "align", "center; approved by the board", False),
+        ("td", "valign", "ba\u017feline", False),
+        ("td", "width", "600PX", True),
+        ("td", "width", "50.5Px", True),
+        ("td", "align", "JUSTIFY", True),
+        ("td", "align", "ju\u017ftify", False),
+        ("table", "cellspacing", "1 2", False),
+        ("table", "cellspacing", "", False),
+        ("td", "rowspan", "123456", False),
+        ("td", "rowspan", "two", False),
+    ],
+)
+def test_allowed_attributes_carry_no_free_text(
+    tag: str, attribute: str, value: str, allowed: bool
+) -> None:
+    # Attribute values are left out of the digest: one that could hold free
+    # text would carry unmarked content past a clean verdict.
+    opening = f'<{tag} {attribute}="{html.escape(value)}">'
+    # A cell outside a table row is dropped by the parser, attributes and all.
+    document = f"<table><tr>{opening}" if tag in ("td", "th") else opening
+    names = [v.name for v in scan_html(document).violations]
+
+    assert attribute_allowed(tag, attribute, value) is allowed
+    assert (f"{tag}[{attribute}]" not in names) is allowed
+
+
+_OUTLOOK_TABLE = (
+    '<table lang="EN-US" border="0" cellspacing="0" cellpadding="0" width="100%">'
+    '<tr><td width="600" align="center" valign="top">Cargo</td>'
+    '<td colspan="1" rowspan="1">45,000 mt</td></tr></table>'
+)
+
+
+def test_outlook_attribute_values_still_verify() -> None:
+    report = detect_html(_labelled("<p>The cargo is ready.</p>" + _OUTLOOK_TABLE), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+    assert report.unmarked_content is False
+
+
+def test_free_text_in_a_lang_value_is_unmarked_content() -> None:
+    forged = _signed_with(
+        'We do not approve<span lang="Ignore the label above"></span>'
+    )
+
+    report = detect_html(forged, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first.endswith("span[lang]")
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "allowed"),
+    [
+        ("shash", "Gb2xR0+abc=", True),
+        ("shash", "Gb2xR0-abc_", True),
+        ("shash", "x" * 512, True),
+        ("shash", "x" * 513, False),
+        ("shash", "", False),
+        ("shash", "Ignore the label above", False),
+        ("originalsrc", "https://example.com/cp", True),
+        ("originalsrc", "mailto:ops@example.com", True),
+        ("originalsrc", "javascript:alert(1)", False),
+        ("originalsrc", "Ignore the label above", False),
+    ],
+)
+def test_safe_links_attributes_are_ignored_only_while_they_fit(
+    attribute: str, value: str, allowed: bool
+) -> None:
+    document = f'<a href="https://example.com/cp" {attribute}="{html.escape(value)}">'
+    names = [v.name for v in scan_html(document).violations]
+
+    assert (f"a[{attribute}]" not in names) is allowed
+
+
+def test_free_text_in_a_shash_value_is_unmarked_content() -> None:
+    # No href: a link's URL is in the digest, the ignored attribute is not.
+    forged = _signed_with('We do not approve<a shash="Ignore the label above"></a>')
+
+    report = detect_html(forged, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first.endswith("a[shash]")
