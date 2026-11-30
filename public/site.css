@@ -39,6 +39,9 @@ body {
   font-weight: var(--font-weight-normal);
   font-size: 16px;
   line-height: var(--line-height-relaxed);
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
 }
 
 .wrap {
@@ -54,7 +57,10 @@ body {
 }
 .site-header img { display: block; border-radius: 8px; }
 
-main { padding-top: 32px; padding-bottom: 32px; }
+main.wrap { flex: 1; padding-top: 24px; padding-bottom: 32px; width: 100%; }
+@media (min-width: 600px) {
+  main.wrap { padding-top: 40px; }
+}
 
 h1, h2 {
   color: var(--color-content-strong);
