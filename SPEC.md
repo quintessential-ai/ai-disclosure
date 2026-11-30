@@ -617,7 +617,11 @@ target, image source, link title or image description changes it.
    kind, such as `Subject` or `Date`, does not stop the check.
 
    The HTML part's transfer encoding is undone strictly, and so is that of
-   any part holding it. A quoted-printable body is undecodable, exit status
+   any part holding it. Its `Content-Transfer-Encoding`, read as written with
+   folding removed, surrounding whitespace trimmed and ASCII letters
+   lowercased, must be `7bit`, `8bit`, `binary`, `quoted-printable` or
+   `base64`, or absent; any other, including one with a comment, is
+   undecodable, exit status 2. A quoted-printable body is undecodable, exit status
    2, when an `=` is followed by anything other than two hex digits, CRLF or
    LF, or when it holds a CR not followed by LF. A base64 body is
    undecodable when, once CR, LF, space and tab are removed, it holds a

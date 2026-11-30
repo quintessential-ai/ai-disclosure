@@ -1180,6 +1180,106 @@ def test_a_well_formed_base64_body_verifies(line_end):
     assert report.verdict is Verdict.VERIFIED
 
 
+_ENCODING_SPELLINGS = pytest.mark.parametrize(
+    "spell",
+    [
+        lambda name: name + b" ",
+        lambda name: name + b"\t",
+        lambda name: b"\r\n " + name,
+        lambda name: name.upper(),
+        lambda name: name.title(),
+    ],
+    ids=["trailing-space", "trailing-tab", "folded", "upper-case", "mixed-case"],
+)
+
+
+def _qp_with_bare_cr() -> bytes:
+    return _quoted_printable().replace(b"<p>We do", b"\r<p>We do")
+
+
+def _b64_with_inner_equals() -> bytes:
+    b64 = _base64()
+    return b64[:40] + b"=" + b64[40:]
+
+
+@_ENCODING_SPELLINGS
+def test_a_malformed_body_is_undecodable_however_its_encoding_is_spelt(spell):
+    # Python decodes under each spelling, so the strict check reads each too.
+    qp = _encoded_eml(_qp_with_bare_cr(), spell(b"quoted-printable"))
+    b64 = _encoded_eml(_b64_with_inner_equals(), spell(b"base64"))
+
+    with pytest.raises(MessageDecodeError, match="quoted-printable body is malformed"):
+        detect_message(qp, KEYS)
+    with pytest.raises(MessageDecodeError, match="base64 body is malformed"):
+        detect_message(b64, KEYS)
+
+
+@_ENCODING_SPELLINGS
+def test_a_well_formed_body_verifies_however_its_encoding_is_spelt(spell):
+    qp = _encoded_eml(_quoted_printable(), spell(b"quoted-printable"))
+    b64 = _encoded_eml(_base64(), spell(b"base64"))
+
+    assert detect_message(qp, KEYS).verdict is Verdict.VERIFIED
+    assert detect_message(b64, KEYS).verdict is Verdict.VERIFIED
+
+
+def test_the_cli_exits_2_on_a_malformed_body_whose_encoding_has_a_trailing_space(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    eml = tmp_path / "mail.eml"
+    eml.write_bytes(_encoded_eml(_qp_with_bare_cr(), b"quoted-printable "))
+    jwks = tmp_path / "jwks.json"
+    jwks.write_text(json.dumps(golden_jwks()))
+
+    assert cli.main([str(eml), "--jwks", str(jwks)]) == cli.EXIT_ERROR
+    assert "quoted-printable body is malformed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        # Python decodes uuencode; a reader that does not shows the encoded text.
+        b"x-uuencode",
+        b"uuencode",
+        b"x-token",
+        # Python drops a comment; a reader that does not knows no such name.
+        b"base64 (encoded)",
+        b"(encoded) quoted-printable",
+    ],
+)
+def test_a_transfer_encoding_outside_rfc_2045s_five_is_undecodable(encoding):
+    raw = _encoded_eml(_labelled(_APPROVED).encode(), encoding)
+
+    with pytest.raises(MessageDecodeError, match="Content-Transfer-Encoding"):
+        detect_message(raw, KEYS)
+
+
+def test_a_transfer_encoding_outside_the_five_on_a_holding_part_is_undecodable():
+    raw = _framed_eml(
+        b"--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        + _labelled(_APPROVED).encode()
+        + b"\r\n--B--\r\n",
+        b'Content-Type: multipart/mixed; boundary="B"',
+        b"Content-Transfer-Encoding: x-uuencode",
+    )
+
+    with pytest.raises(MessageDecodeError, match="Content-Transfer-Encoding"):
+        detect_message(raw, KEYS)
+
+
+@pytest.mark.parametrize("encoding", [b"7bit", b"8bit", b"binary", b"7BIT "])
+def test_an_identity_transfer_encoding_verifies(encoding):
+    raw = _encoded_eml(_labelled(_APPROVED).encode(), encoding)
+
+    assert detect_message(raw, KEYS).verdict is Verdict.VERIFIED
+
+
+def test_an_8bit_part_with_non_ascii_text_verifies():
+    raw = _encoded_eml(_labelled("<p>Zahlung für é</p>").encode(), b"8bit")
+
+    assert detect_message(raw, KEYS).verdict is Verdict.VERIFIED
+
+
 # ---------------------------------------------------------------------------
 # A Content-Disposition readers may take differently is refused
 # ---------------------------------------------------------------------------
