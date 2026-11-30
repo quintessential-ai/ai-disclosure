@@ -1,0 +1,52 @@
+{
+  "keys": [
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "CGKJ5_1jASwkQ7DbKX20L5I8fmUHuomHtTh14t1g29A",
+      "kid": "SyBXw6Y2-eAJQyK82bG1yGyRiCuWnTjE9cYLefIxqkc",
+      "use": "sig",
+      "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "yNbwL3RnrMRvXyyelyWdrZ_yUzcd-LGyaAK_Zp7JibY",
+      "kid": "MCk_bCjEoF6iqhhf3xGvgIn_HWKHFu-E0tjUUByQ5sI",
+      "use": "sig",
+      "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "VwYJ-UWmo41NYYsmbZkLuU0oiUvyiUN8NWWAfzJO_N4",
+      "kid": "HsyxGa5FjrSE9Z3fPJPXemfIFHRm_ioXLuxSvbkAfJc",
+      "use": "sig",
+      "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "yzwTkh71M6VtPqskhHPqfxXhvyK-vIaaRmzEtwl6hQU",
+      "kid": "ujM8rSCdrgnyzAqMx_d7-kNo03z-cH_4E1Dh2ysQ6os",
+      "use": "sig",
+      "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "BSJApsClyoyRGgvGdlZ04P8vVVyah17MAyo9skHJBpQ",
+      "kid": "qyB66dbA99HIrkQ65DPAif1dsnyrKlns8xBHpZ6YLRo",
+      "use": "sig",
+      "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "BdmX74JzqYh1GCYjPTW07aC5yTWHA-b0a4X-DICFK9w",
+      "kid": "UvvNmPLTK2t_BHN5-aq-y7aCVF6duwVsusoY_2DSNwo",
+      "use": "sig",
+      "alg": "EdDSA"
+    }
+  ]
+}
