@@ -32,9 +32,10 @@ someone changed it afterwards.
 Each message also carries a visible footer saying the same in words. When the
 issuer is configured with the address of the page that publishes this
 specification, the footer ends with the line "How to check this label:"
-followed by that address as a visible link. The footer is inside the content container, so the link is covered by
-the digest: a changed link reads as content changed after signing. This
-specification covers only the machine-readable marker.
+followed by that address as a visible link. The footer is inside the content
+container, so the link is covered by the digest: a changed link reads as
+content changed after signing. This specification covers only the
+machine-readable marker.
 
 Office (`.docx`, `.xlsx`, `.pptx`) and PDF files written by Complexio Stevie
 carry the same token in their metadata; see [Files](#files).
@@ -195,6 +196,11 @@ The marker vouches for content held in a fixed set of elements, attributes
 and URL schemes. Anything else in a message is a *violation*. A verifier
 does not predict how a mail client would render such markup; it reports it.
 
+In this specification, *ASCII case-insensitive* means that only `A`–`Z` and
+`a`–`z` match each other; no other character is folded. *Trimmed* means
+that only ASCII whitespace (tab, LF, FF, CR and space) is removed from each
+end.
+
 **Elements** (HTML namespace): `p`, `br`, `div`, `span`, `a`, `b`, `strong`,
 `i`, `em`, `u`, `small`, `blockquote`, `pre`, `code`,
 `h1`–`h6`, `hr`, `ul`, `ol` (no `start` or `type`: a list counter can
@@ -220,10 +226,22 @@ other element in `head`.
 | `img` | `src`, `alt` (no size: a zero size hides a signed image) |
 | `table` | `border`, `cellpadding`, `cellspacing`, `width` |
 | `td`, `th` | `colspan`, `rowspan`, `align`, `valign`, `width` |
-| `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with such a label in it; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. |
+| `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with exactly one, holding such a label, and only when every parameter name is ASCII; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. Declarations in the document, `charset` and `content` alike, that name different encodings are a violation, `#conflicting-charset`. A `charset` or `content` value written with a character reference (any `&` in the markup as written) is a violation. |
 
 `originalsrc` and `shash` on `a` are ignored: never a violation, and not part
 of the digest.
+
+**Sniffed charset.** When no MIME charset decides how a browser decodes the
+document (a bare HTML file, or an email HTML part without a `charset`
+parameter), the verifier sniffs its bytes as the HTML Standard does: a byte
+order mark, then the prescan of the first 1024 bytes, which reads `meta`
+attributes as written and decodes no character reference. An encoding other
+than UTF-8 found this way is a violation, `#prescan-charset`.
+
+**Shift characters.** Text or an attribute value holding ESC (U+001B), SO
+(U+000E) or SI (U+000F) is a violation, `#escape-character`. These switch a
+stateful encoding such as ISO-2022-JP: a browser reading the body in one
+hides or changes text the digest covers.
 
 **URL schemes.** After the preprocessing in [URL items](#url-items) (trim
 C0 controls and spaces; remove tab, LF and CR), a URL's scheme is the text
@@ -360,7 +378,7 @@ An empty value contributes nothing.
 
 A **strictly valid Safe Links URL**:
 
-- begins with `https://`, compared case-insensitively;
+- begins with `https://`, compared ASCII case-insensitively;
 - its host is the text after `https://` up to the first `/`, `?` or `#`;
 - that host consists of ASCII characters only (tested before lowercasing)
   and, lowercased, fully matches
@@ -425,10 +443,10 @@ Otherwise it is written as:
    `#`. Split it after its leading `/` (an empty path is one empty segment)
    at each `/`, percent-encode each segment with the *path set*, and resolve
    them in order: a segment that is `..`, `.%2e`, `%2e.` or `%2e%2e`
-   (case-insensitively) removes the last kept segment, if any; one that is
-   `.` or `%2e` is dropped; any other is kept. When the final segment is a
-   dot segment, an empty segment is kept after it. Write `/` and the kept
-   segments joined by `/`;
+   (ASCII case-insensitively) removes the last kept segment, if any; one
+   that is `.` or `%2e` is dropped; any other is kept. When the final
+   segment is a dot segment, an empty segment is kept after it. Write `/`
+   and the kept segments joined by `/`;
 6. if there is a `?` before any `#`: `?` and the text up to the `#`,
    percent-encoded with the *query set*;
 7. if there is a `#`: `#` and the rest, percent-encoded with the
@@ -494,9 +512,10 @@ target, image source, link title or image description changes it.
    header is not as specified above (`typ` other than `ai-disclosure+jwt`,
    `crit` present, `alg` other than `EdDSA` or `none`), or whose payload is
    not a version-1 payload: `spec` other than `complexio-ai-disclosure/1`,
-   `ai_generated` not `true`, a missing or wrongly typed claim, or an empty
-   string, or a `mid` that is not 32 lowercase hex characters. A rejected token is never
-   verified, whatever its signature. A malformed token (see [Token](#token))
+   `ai_generated` not `true`, a missing or wrongly typed claim, an empty
+   `generator`, `on_behalf_of`, `canon` or `content_sha256`, or a `mid` that
+   is not 32 lowercase hex characters. A rejected token is never verified,
+   whatever its signature. A malformed token (see [Token](#token))
    is rejected too, and names no container.
 4. Check the signature: find the key whose `kid` matches in Complexio's
    published key set (below) and verify the Ed25519 signature over the JWS
@@ -544,10 +563,23 @@ target, image source, link title or image description changes it.
 
    In an email, the HTML body is the part a MIME reader takes as the body
    when it prefers HTML (the reference implementation uses Python's
-   `EmailMessage.get_body`). A part whose charset label the WHATWG Encoding
-   Standard maps to windows-1252 (`us-ascii` and `iso-8859-1` among them) is
-   decoded as windows-1252, as a browser decodes it. Every other leaf part a reader may see is also
-   content outside the original container: any part that is not marked
+   `EmailMessage.get_body`).
+
+   The HTML body's `charset` parameter is read only through the WHATWG
+   Encoding Standard's label table: trimmed, ASCII case-insensitive. A label
+   the table maps to UTF-8 or windows-1252 (`us-ascii`, `iso-8859-1` and
+   `latin1` among them) is accepted, and the part is decoded as a browser
+   decodes that encoding. A byte order mark decides over the label, as in a
+   browser: UTF-8 is decoded as UTF-8, UTF-16 is undecodable. Any other
+   label, whether the table knows it or not, makes the part undecodable:
+   exit status 2. So does a `Content-Type` header that declares a charset
+   and holds a character outside printable ASCII, a second `charset`
+   parameter, or a `charset` parameter encoded (RFC 2231) in a charset other
+   than US-ASCII or UTF-8. A part without a `charset` parameter is read as
+   US-ASCII, each byte outside it as U+FFFD.
+
+   Every other leaf part a reader may see is also content outside the
+   original container: any part that is not marked
    `Content-Disposition: attachment` and is not inside such a part, for
    example a second HTML part, an inline image, an inline forwarded message,
    or a `text/plain` part outside the HTML body's alternative. The one
@@ -581,7 +613,8 @@ message without a verifying marker keeps its verdict. The reference detector rep
 original container, or else the first in the message, as
 `inside:NAME` or `outside:NAME`, with the total count. `NAME` is an element
 (`style`), an element and attribute (`p[style]`), or one of `#comment`,
-`#foster-parented`, `#text-in-head` and `#content-not-in-body`.
+`#foster-parented`, `#text-in-head`, `#content-not-in-body`,
+`#conflicting-charset`, `#escape-character` and `#prescan-charset`.
 
 ### Earlier marker format
 
