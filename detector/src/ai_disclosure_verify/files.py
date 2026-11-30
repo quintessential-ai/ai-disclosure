@@ -68,12 +68,12 @@ _DATA_DESCRIPTOR = b"PK\x07\x08"
 _ZIP64_EXTRA_ID = 0x0001
 _ZIP64_MARK = 0xFFFFFFFF
 _ZIP64_DISK_MARK = 0xFFFF
-# A part name holds no control character (ECMA-376 Part 2, 9.1.1), C1
-# included: a part name is an IRI, whose characters start at U+00A0. A line
-# feed in one would let two ``ooxml-parts/1`` listings read the same.
 # XML's whitespace (XML 1.0, production 3): routing text is stripped of
 # these and no other character.
 _XML_WHITESPACE = " \t\r\n"
+# A part name holds no control character (ECMA-376 Part 2, 9.1.1), C1
+# included: a part name is an IRI, whose characters start at U+00A0. A line
+# feed in one would let two ``ooxml-parts/1`` listings read the same.
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -258,10 +258,11 @@ def _central_names(
 
 
 def _entry_disks(data: bytes, cd_start: int) -> list[int | None]:
-    """The disk each central record's entry starts on; None where it defers to a Zip64 field that does not hold it.
+    """The disk each central record's entry starts on.
 
-    Read whatever else the record's extra field holds, so a disk other than
-    0 is found even behind an extra field the coverage check rejects.
+    None where the record defers the disk to its Zip64 field and that field
+    is not read: it does not hold the disk, or the record's extra field fails
+    the coverage check.
     """
     disks: list[int | None] = []
     position = cd_start

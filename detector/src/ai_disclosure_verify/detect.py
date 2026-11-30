@@ -786,6 +786,8 @@ def _claims_error(header: Mapping[str, Any], claims: Mapping[str, Any]) -> str |
         return f"unsupported header members {extra!r}"
     if not isinstance(header.get("kid", ""), str):
         return "header kid is not a string"
+    if header.get("kid") == "":
+        return "header kid is empty"
     # A tuple compares by equality, so an unhashable alg is refused, not raised.
     if header.get("alg") not in (ALG_EDDSA, ALG_NONE):
         return f"unsupported alg {header.get('alg')!r}"

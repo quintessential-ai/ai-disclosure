@@ -200,14 +200,14 @@ def check_signature(
     ``keys=None`` means the caller has no key set, so a signed token is
     reported ``NOT_CHECKED`` rather than valid. A header member other than
     ``HEADER_MEMBERS`` (``crit`` and ``b64`` among them), a ``kid`` that is
-    not a string, or an algorithm other than ``EdDSA``/``none`` is
+    not a string or is empty, or an algorithm other than ``EdDSA``/``none`` is
     ``INVALID``: this profile understands no extensions.
     """
     alg = token.header.get("alg")
     if not HEADER_MEMBERS.issuperset(token.header):
         return SignatureStatus.INVALID
-    kid = token.header.get("kid", "")
-    if not isinstance(kid, str):
+    kid = token.header.get("kid")
+    if "kid" in token.header and (not isinstance(kid, str) or not kid):
         return SignatureStatus.INVALID
     if alg == ALG_NONE:
         if token.signature:
@@ -217,7 +217,7 @@ def check_signature(
         return SignatureStatus.INVALID
     if keys is None:
         return SignatureStatus.NOT_CHECKED
-    key = keys.get(kid)
+    key = keys.get(kid) if kid is not None else None
     if key is None:
         return SignatureStatus.UNKNOWN_KEY
     try:
@@ -238,7 +238,7 @@ def keys_from_jwks(jwks: object) -> dict[str, Ed25519PublicKey]:
 
     As RFC 7517 section 5 asks, an entry this profile cannot use is skipped
     rather than failing the set, with a warning when it is an Ed25519 key. An
-    entry without a ``kid`` takes its RFC 7638 thumbprint, and a ``kid`` two
+    entry without a ``kid`` member takes its RFC 7638 thumbprint, and a ``kid`` two
     usable entries share names no key, with a warning.
 
     Raises:
@@ -264,7 +264,7 @@ def keys_from_jwks(jwks: object) -> dict[str, Ed25519PublicKey]:
                     extra={"entry": position},
                 )
             continue
-        kid = entry.get("kid") or jwk_thumbprint(key)
+        kid = entry["kid"] if "kid" in entry else jwk_thumbprint(key)
         if kid in keys:
             shared.add(kid)
         keys[kid] = key
@@ -284,7 +284,7 @@ def _verification_key(entry: object) -> Ed25519PublicKey | None:
     key_ops = entry.get("key_ops", ["verify"])
     if not isinstance(key_ops, list) or "verify" not in key_ops:
         return None
-    if not isinstance(entry.get("kid", ""), str):
+    if "kid" in entry and (not isinstance(entry["kid"], str) or not entry["kid"]):
         return None
     x = entry.get("x")
     if not isinstance(x, str):
