@@ -21,7 +21,7 @@ from xml.etree import ElementTree
 
 from defusedxml.ElementTree import fromstring
 
-from ai_disclosure_verify.jws import b64url_encode
+from ai_disclosure_verify.jws import TOKEN_WHITESPACE, b64url_encode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -693,7 +693,7 @@ def ooxml_token(data: bytes) -> str | None:
         raise ValueError(msg)
     for prop in props.iterfind(f"{{{_NS_CUSTOM}}}property"):
         if prop.get("name") == FILE_PROPERTY:
-            return (prop[0].text or "").strip() if len(prop) else ""
+            return (prop[0].text or "").strip(TOKEN_WHITESPACE) if len(prop) else ""
     return None
 
 
