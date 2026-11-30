@@ -12,11 +12,6 @@ operates. Key ids are opaque on purpose. A `kid` is the key's RFC 7638 thumbprin
 customer, so the public set does not reveal whom we sign for. Any key in the set can sign for
 any organisation; the signed token names which (`on_behalf_of`).
 
-## Before the first key
-
-The first key goes in only once CI runs the detector tests and the key-set check on every pull
-request.
-
 ## Adding a deployment's key, before its first signed mail
 
 1. Generate an Ed25519 key for the deployment and store the private key as that deployment's
