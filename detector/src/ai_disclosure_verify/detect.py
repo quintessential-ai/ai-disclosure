@@ -833,7 +833,9 @@ def _check_content_type(raw: str) -> None:
 # A quoted-printable "=" that is not an escape or a soft line break, or a CR
 # that does not end a line. Python reads "=" and a bare CR as a soft line
 # break and drops what follows up to the next LF; another reader keeps it.
-_QP_MALFORMED = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r\n|\n)|\r(?!\n)")
+# An "=" ending the body is a soft break: in a multipart, the line break
+# after it belongs to the boundary, and nothing follows it to hide.
+_QP_MALFORMED = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r\n|\n|\Z)|\r(?!\n)")
 _BASE64_WHITESPACE = re.compile(rb"[\t\n\r ]")
 
 
@@ -841,6 +843,8 @@ _BASE64_WHITESPACE = re.compile(rb"[\t\n\r ]")
 _TRANSFER_ENCODINGS = frozenset(
     {"", "7bit", "8bit", "binary", "quoted-printable", "base64"}
 )
+# RFC 2045 6.4: a multipart's own body is never encoded.
+_IDENTITY_ENCODINGS = frozenset({"", "7bit", "8bit", "binary"})
 _FOLD = re.compile(r"\r?\n(?=[\t ])")
 
 
@@ -878,10 +882,18 @@ def _decoded_body(part: MIMEPart) -> bytes:
             quoted-printable "=" not followed by two hex digits, CRLF or LF,
             or a CR not followed by LF; a base64 character outside the
             alphabet once CR, LF, space and tab are removed, an "=" before
-            the end, or padding that does not close the last group of four.
+            the end, or padding that does not close the last group of four;
+            a multipart part encoded other than 7bit, 8bit or binary.
 
     """
     encoding = _transfer_encoding(part)
+    if part.is_multipart():
+        # Never decoded: each part is, by its own field. Only the name is
+        # checked here.
+        if encoding not in _IDENTITY_ENCODINGS:
+            msg = f"a multipart part has the transfer encoding {encoding!r}"
+            raise ValueError(msg)
+        return b""
     # The body as received; get_payload() without decode can re-decode it.
     payload = getattr(part, "_payload", None)
     if not isinstance(payload, str):
@@ -907,29 +919,23 @@ def _decoded_body(part: MIMEPart) -> bytes:
     return data
 
 
-# RFC 2183's Content-Disposition, with RFC 822's folding whitespace between
-# its words: a disposition type, then "; name=value" parameters, each value a
-# token or a quoted string. A trailing ";" is accepted, as in a Content-Type.
-_TOKEN = r"[!#$%&'*+\-.0-9A-Z^_`a-z{|}~]+"
-_FWS = r"(?:[\t ]|\r?\n[\t ])*"
-_QUOTED_STRING = r'"(?:[^"\\\r\n]|\\[^\r\n]|\r?\n[\t ])*"'
-_DISPOSITION = re.compile(
-    rf"{_FWS}{_TOKEN}{_FWS}"
-    rf"(?:;{_FWS}{_TOKEN}{_FWS}={_FWS}(?:{_TOKEN}|{_QUOTED_STRING}){_FWS})*"
-    rf"(?:;{_FWS})?"
-)
+# An RFC 2045 token, as RFC 2183's disposition type must be.
+_TOKEN = re.compile(r"[!#$%&'*+\-.0-9A-Z^_`a-z{|}~]+")
 
 
 def _check_dispositions(message: MIMEPart) -> None:
-    """Refuse a part whose Content-Disposition readers may take differently.
+    """Refuse a part whose Content-Disposition type readers may take differently.
 
-    The field decides whether a reader shows a part or offers it as an
-    attachment. Python reads the first of two fields, and its own reading of
-    a malformed one; another reader may take the second, or none.
+    The type decides whether a reader shows a part or offers it as an
+    attachment. Python reads the first of two fields; another reader may take
+    the second. Python's type is the text before the first ";", trimmed; a
+    reader that parses RFC 2183 reads the same only when that text is a bare
+    token. The parameters, a file name among them, decide neither, so a
+    malformed one is left alone.
 
     Raises:
         MessageDecodeError: A part has more than one Content-Disposition
-            field, or one that does not follow RFC 2183's syntax.
+            field, or one whose type is not a bare RFC 2045 token.
 
     """
     pending: list[Message] = [message]
@@ -943,10 +949,11 @@ def _check_dispositions(message: MIMEPart) -> None:
         if len(fields) > 1:
             msg = "cannot read the message: a part has more than one content-disposition field"
             raise MessageDecodeError(msg)
-        if fields and _DISPOSITION.fullmatch(fields[0]) is None:
+        disposition = _FOLD.sub("", fields[0]).partition(";")[0] if fields else ""
+        if fields and _TOKEN.fullmatch(disposition.strip("\t ")) is None:
             msg = (
-                "cannot read the message: a part's content-disposition field is"
-                f" malformed: {fields[0]!r}"
+                "cannot read the message: a part's content-disposition type is"
+                f" not a token: {fields[0]!r}"
             )
             raise MessageDecodeError(msg)
         children = part.get_payload()

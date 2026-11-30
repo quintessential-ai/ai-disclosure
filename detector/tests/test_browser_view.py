@@ -1109,14 +1109,12 @@ def _base64() -> bytes:
         lambda qp: qp.replace(b"<p>We do", b"=G1<p>We do"),
         lambda qp: qp.replace(b"<p>We do", b"= \n<p>We do"),
         lambda qp: qp.replace(b"<p>We do", b"\r<p>We do"),
-        lambda qp: qp.rstrip(b"\n") + b"=",
     ],
     ids=[
         "soft-break-with-bare-cr",
         "not-hex",
         "space-before-break",
         "bare-cr",
-        "at-end",
     ],
 )
 def test_a_malformed_quoted_printable_body_is_undecodable(malform):
@@ -1135,6 +1133,22 @@ def test_a_well_formed_quoted_printable_body_verifies(line_end):
     report = detect_message(_encoded_eml(qp, b"quoted-printable"), KEYS)
 
     assert report.verdict is Verdict.VERIFIED
+
+
+def test_a_quoted_printable_body_ending_in_a_soft_break_verifies():
+    qp = _quoted_printable().rstrip(b"\n") + b"="
+    single = _encoded_eml(qp, b"quoted-printable")
+    # The CRLF after the "=" belongs to the boundary.
+    multipart = _framed_eml(
+        b"--B\r\nContent-Type: text/html; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        + qp.replace(b"\n", b"\r\n")
+        + b"\r\n--B--\r\n",
+        b'Content-Type: multipart/alternative; boundary="B"',
+    )
+
+    assert detect_message(single, KEYS).verdict is Verdict.VERIFIED
+    assert detect_message(multipart, KEYS).verdict is Verdict.VERIFIED
 
 
 def test_a_quoted_printable_part_before_a_boundary_verifies():
@@ -1267,6 +1281,31 @@ def test_a_transfer_encoding_outside_the_five_on_a_holding_part_is_undecodable()
         detect_message(raw, KEYS)
 
 
+def _in_multipart(encoding: bytes) -> bytes:
+    return _framed_eml(
+        b"--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        + _labelled(_APPROVED).encode()
+        + b"\r\n--B--\r\n",
+        b'Content-Type: multipart/mixed; boundary="B"',
+        b"Content-Transfer-Encoding: " + encoding,
+    )
+
+
+@pytest.mark.parametrize("encoding", [b"quoted-printable", b"base64", b"Base64 "])
+def test_a_multipart_holding_the_html_encoded_other_than_identity_is_undecodable(
+    encoding,
+):
+    with pytest.raises(MessageDecodeError, match="multipart"):
+        detect_message(_in_multipart(encoding), KEYS)
+
+
+@pytest.mark.parametrize("encoding", [b"7bit", b"8bit", b"binary", b"8BIT "])
+def test_a_multipart_holding_the_html_with_an_identity_encoding_verifies(encoding):
+    report = detect_message(_in_multipart(encoding), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+
+
 @pytest.mark.parametrize("encoding", [b"7bit", b"8bit", b"binary", b"7BIT "])
 def test_an_identity_transfer_encoding_verifies(encoding):
     raw = _encoded_eml(_labelled(_APPROVED).encode(), encoding)
@@ -1314,27 +1353,23 @@ def _with_sibling(*fields: bytes, container: bytes = b"") -> bytes:
     "fields",
     [
         (b"Content-Disposition: attachment", b"Content-Disposition: inline"),
-        (b"Content-Disposition: attachment;; filename=a.txt",),
-        (b"Content-Disposition: attachment; filename",),
-        (b"Content-Disposition: attachment; filename=a b.txt",),
-        (b"Content-Disposition: attachment; filename=a@b",),
         (b"Content-Disposition: attachment, inline",),
         (b"Content-Disposition: attachment (inline)",),
+        (b"Content-Disposition: (inline) attachment",),
         (b"Content-Disposition: attachment\r\n filename=a.txt",),
-        (b'Content-Disposition: attachment; filename="a.txt',),
+        (b"Content-Disposition: =?utf-8?q?attachment?=",),
+        (b'Content-Disposition: "attachment"',),
         (b"Content-Disposition: ; filename=a.txt",),
         (b"Content-Disposition: ",),
     ],
     ids=[
         "two-fields",
-        "empty-parameter",
-        "parameter-without-value",
-        "space-in-token",
-        "tspecial-in-token",
         "comma",
         "comment",
+        "leading-comment",
         "folded-without-semicolon",
-        "unclosed-quote",
+        "encoded-word",
+        "quoted",
         "no-type",
         "empty",
     ],
@@ -1364,8 +1399,36 @@ def test_two_content_disposition_fields_on_a_container_are_undecodable():
         b'\tfilename="=?utf-8?B?w6kudHh0?="; size=11',
         b"Content-Disposition: attachment; filename*=utf-8''%E2%82%AC.txt",
         b'Content-Disposition: attachment; filename = "a \\"b\\".txt";',
+        b"Content-Disposition: \r\n attachment ; filename=a.txt",
+        # Parameters decide nothing a reader shows, so a malformed one is
+        # left alone.
+        b"Content-Disposition: attachment;; filename=a.txt",
+        b"Content-Disposition: attachment; filename",
+        b"Content-Disposition: attachment; filename=",
+        b"Content-Disposition: attachment; filename=Q3 report.pdf",
+        b"Content-Disposition: attachment; filename=a@b",
+        b"Content-Disposition: attachment; filename==?utf-8?B?4oKsLnR4dA==?=",
+        "Content-Disposition: attachment; filename=résumé.pdf".encode(),
+        b'Content-Disposition: attachment; filename="a.txt',
+        b"Content-Disposition: attachment; filename=a.txt (note)",
     ],
-    ids=["bare", "token-value", "encoded-word-folded", "rfc2231", "escaped-quotes"],
+    ids=[
+        "bare",
+        "token-value",
+        "encoded-word-folded",
+        "rfc2231",
+        "escaped-quotes",
+        "folded-type",
+        "empty-parameter",
+        "parameter-without-value",
+        "empty-value",
+        "space-in-value",
+        "tspecial-in-value",
+        "unquoted-encoded-word",
+        "raw-utf-8",
+        "unclosed-quote",
+        "comment-in-parameters",
+    ],
 )
 def test_an_attachment_beside_the_html_verifies(field):
     report = detect_message(_with_sibling(field), KEYS)
