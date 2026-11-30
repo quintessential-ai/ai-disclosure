@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import html
 import json
+import quopri
 from email import message_from_bytes
 from email import policy as email_policy
 from email.message import EmailMessage
@@ -1070,3 +1071,302 @@ def test_a_raw_content_type_readers_may_split_differently_is_refused(
 )
 def test_a_raw_content_type_every_reader_splits_alike_is_accepted(value: str) -> None:
     detect_module._check_content_type(value)
+
+
+# ---------------------------------------------------------------------------
+# A transfer encoding readers may undo differently is refused
+# ---------------------------------------------------------------------------
+
+_APPROVED = "<p>We do not approve the payment.</p>"
+
+
+def _encoded_eml(body: bytes, encoding: bytes) -> bytes:
+    return _framed_eml(
+        body,
+        b"Content-Type: text/html; charset=utf-8",
+        b"Content-Transfer-Encoding: " + encoding,
+    )
+
+
+def _quoted_printable() -> bytes:
+    """The signed body in quoted-printable: LF line ends, soft breaks, ``=3D``."""
+    return quopri.encodestring(_labelled(_APPROVED).encode())
+
+
+def _base64() -> bytes:
+    return base64.encodebytes(_labelled(_APPROVED).encode())
+
+
+@pytest.mark.parametrize(
+    "malform",
+    [
+        # Python takes "=" and a bare CR as a soft line break and drops the
+        # visible paragraph up to the next LF; another reader shows it.
+        lambda qp: qp.replace(
+            b"<p>We do",
+            b'=\r<p>We approve the payment.</p><div style=3D"display:none">\n<p>We do',
+        ),
+        lambda qp: qp.replace(b"<p>We do", b"=G1<p>We do"),
+        lambda qp: qp.replace(b"<p>We do", b"= \n<p>We do"),
+        lambda qp: qp.replace(b"<p>We do", b"\r<p>We do"),
+        lambda qp: qp.rstrip(b"\n") + b"=",
+    ],
+    ids=[
+        "soft-break-with-bare-cr",
+        "not-hex",
+        "space-before-break",
+        "bare-cr",
+        "at-end",
+    ],
+)
+def test_a_malformed_quoted_printable_body_is_undecodable(malform):
+    raw = _encoded_eml(malform(_quoted_printable()), b"quoted-printable")
+
+    with pytest.raises(MessageDecodeError, match="quoted-printable"):
+        detect_message(raw, KEYS)
+
+
+@pytest.mark.parametrize("line_end", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_a_well_formed_quoted_printable_body_verifies(line_end):
+    qp = _quoted_printable().replace(b"\n", line_end)
+    assert b"=" + line_end in qp
+    assert b"=3D" in qp
+
+    report = detect_message(_encoded_eml(qp, b"quoted-printable"), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+
+
+def test_a_quoted_printable_part_before_a_boundary_verifies():
+    labelled = _labelled("<p>" + "é" * 120 + "</p>")
+    message = EmailMessage()
+    message["From"] = "ea@example-shipping.test"
+    message.set_content("plain")
+    message.add_alternative(labelled, subtype="html", cte="quoted-printable")
+
+    report = detect_message(message.as_bytes(policy=email_policy.SMTP), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+
+
+@pytest.mark.parametrize(
+    "malform",
+    [
+        # Python skips an "=" inside the data; a reader that decodes four
+        # characters at a time is shifted by it.
+        lambda b64: b64[:40] + b"=" + b64[40:],
+        lambda b64: b64[:40] + b"!*" + b64[40:],
+        lambda b64: b64[:40] + b"\x0c" + b64[40:],
+        lambda b64: b64.rstrip(b"\n=")[:-1],
+        lambda b64: b64.rstrip(b"\n") + b"\nQQ==QUJD\n",
+    ],
+    ids=["equals-inside", "not-base64", "form-feed", "unpadded", "after-padding"],
+)
+def test_a_malformed_base64_body_is_undecodable(malform):
+    raw = _encoded_eml(malform(_base64()), b"base64")
+
+    with pytest.raises(MessageDecodeError, match="base64"):
+        detect_message(raw, KEYS)
+
+
+@pytest.mark.parametrize(
+    "line_end", [b"\n", b"\r\n", b" \t\r\n"], ids=["lf", "crlf", "ws"]
+)
+def test_a_well_formed_base64_body_verifies(line_end):
+    b64 = _base64().replace(b"\n", line_end)
+
+    report = detect_message(_encoded_eml(b64, b"base64"), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+
+
+# ---------------------------------------------------------------------------
+# A Content-Disposition readers may take differently is refused
+# ---------------------------------------------------------------------------
+
+
+def _with_sibling(*fields: bytes, container: bytes = b"") -> bytes:
+    """The signed HTML part, then a text/plain part saying the opposite."""
+    sibling = (
+        b"Content-Type: text/plain\r\n"
+        + b"".join(field + b"\r\n" for field in fields)
+        + b"\r\nWe approve the payment.\r\n"
+    )
+    if container:
+        sibling = (
+            b'Content-Type: multipart/mixed; boundary="C"\r\n'
+            + container
+            + b"\r\n\r\n--C\r\n"
+            + sibling
+            + b"--C--\r\n"
+        )
+    return _framed_eml(
+        b"--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        + _labelled(_APPROVED).encode()
+        + b"\r\n--B\r\n"
+        + sibling
+        + b"--B--\r\n",
+        b'Content-Type: multipart/mixed; boundary="B"',
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        (b"Content-Disposition: attachment", b"Content-Disposition: inline"),
+        (b"Content-Disposition: attachment;; filename=a.txt",),
+        (b"Content-Disposition: attachment; filename",),
+        (b"Content-Disposition: attachment; filename=a b.txt",),
+        (b"Content-Disposition: attachment; filename=a@b",),
+        (b"Content-Disposition: attachment, inline",),
+        (b"Content-Disposition: attachment (inline)",),
+        (b"Content-Disposition: attachment\r\n filename=a.txt",),
+        (b'Content-Disposition: attachment; filename="a.txt',),
+        (b"Content-Disposition: ; filename=a.txt",),
+        (b"Content-Disposition: ",),
+    ],
+    ids=[
+        "two-fields",
+        "empty-parameter",
+        "parameter-without-value",
+        "space-in-token",
+        "tspecial-in-token",
+        "comma",
+        "comment",
+        "folded-without-semicolon",
+        "unclosed-quote",
+        "no-type",
+        "empty",
+    ],
+)
+def test_a_content_disposition_readers_may_take_differently_is_undecodable(
+    fields: tuple[bytes, ...],
+) -> None:
+    with pytest.raises(MessageDecodeError, match="content-disposition"):
+        detect_message(_with_sibling(*fields), KEYS)
+
+
+def test_two_content_disposition_fields_on_a_container_are_undecodable():
+    raw = _with_sibling(
+        container=b"Content-Disposition: attachment\r\nContent-Disposition: inline",
+    )
+
+    with pytest.raises(MessageDecodeError, match="content-disposition"):
+        detect_message(raw, KEYS)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        b"Content-Disposition: attachment",
+        b"Content-Disposition: Attachment; filename=a.txt",
+        b"Content-Disposition: attachment;\r\n"
+        b'\tfilename="=?utf-8?B?w6kudHh0?="; size=11',
+        b"Content-Disposition: attachment; filename*=utf-8''%E2%82%AC.txt",
+        b'Content-Disposition: attachment; filename = "a \\"b\\".txt";',
+    ],
+    ids=["bare", "token-value", "encoded-word-folded", "rfc2231", "escaped-quotes"],
+)
+def test_an_attachment_beside_the_html_verifies(field):
+    report = detect_message(_with_sibling(field), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+
+
+def test_an_inline_sibling_is_content_outside_the_marker():
+    raw = _with_sibling(b"Content-Disposition: inline")
+
+    assert detect_message(raw, KEYS).verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+
+
+def test_a_space_in_the_html_type_without_a_marker_is_no_marker_in_a_message() -> None:
+    raw = _framed_eml(b"<p>We approve.</p>", b"Content-Type: text/ html; charset=utf-8")
+
+    assert detect_message(raw).verdict is Verdict.NONE
+
+
+# The two repros that read as verified before the strict transfer-encoding
+# check: each must be undecodable by every entry point.
+_QP_CR = _encoded_eml(
+    quopri.encodestring(_labelled(_APPROVED).encode()).replace(
+        b"<p>We do",
+        b'=\r<p>We approve the payment.</p><div style=3D"display:none">\n<p>We do',
+    ),
+    b"quoted-printable",
+)
+_B64_EQ = _encoded_eml(
+    (lambda b64: b64[:40] + b"=" + b64[40:])(
+        base64.encodebytes(_labelled(_APPROVED).encode())
+    ),
+    b"base64",
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "word"),
+    [(_QP_CR, "quoted-printable"), (_B64_EQ, "base64")],
+    ids=["qp-cr", "b64-eq"],
+)
+def test_a_malformed_transfer_encoding_is_undecodable_through_detect_file(
+    raw: bytes, word: str
+) -> None:
+    with pytest.raises(MessageDecodeError, match=word):
+        detect_file(raw, KEYS)
+
+
+@pytest.mark.parametrize(
+    ("raw", "word"),
+    [(_QP_CR, "quoted-printable"), (_B64_EQ, "base64")],
+    ids=["qp-cr", "b64-eq"],
+)
+def test_the_cli_exits_2_on_a_malformed_transfer_encoding(
+    raw: bytes, word: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    eml = tmp_path / "mail.eml"
+    eml.write_bytes(raw)
+    jwks = tmp_path / "jwks.json"
+    jwks.write_text(json.dumps(golden_jwks()))
+
+    assert cli.main([str(eml), "--jwks", str(jwks)]) == cli.EXIT_ERROR
+    assert word in capsys.readouterr().err
+
+
+def test_the_cli_exits_2_on_two_content_disposition_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    eml = tmp_path / "mail.eml"
+    eml.write_bytes(
+        _with_sibling(
+            b"Content-Disposition: attachment", b"Content-Disposition: inline"
+        )
+    )
+    jwks = tmp_path / "jwks.json"
+    jwks.write_text(json.dumps(golden_jwks()))
+
+    assert cli.main([str(eml), "--jwks", str(jwks)]) == cli.EXIT_ERROR
+    assert "content-disposition" in capsys.readouterr().err
+
+
+def test_the_cli_reads_a_space_in_the_html_type_again_as_an_html_body(
+    tmp_path: Path,
+) -> None:
+    eml = tmp_path / "mail.eml"
+    eml.write_bytes(
+        _framed_eml(_labelled().encode(), b"Content-Type: text/ html; charset=utf-8")
+    )
+    jwks = tmp_path / "jwks.json"
+    jwks.write_text(json.dumps(golden_jwks()))
+
+    # Read again as an HTML body, the marker follows the header lines.
+    assert cli.main([str(eml), "--jwks", str(jwks)]) == cli.EXIT_UNVERIFIED
+
+
+def test_the_cli_finds_no_marker_in_a_space_in_the_html_type_without_one(
+    tmp_path: Path,
+) -> None:
+    eml = tmp_path / "mail.eml"
+    eml.write_bytes(
+        _framed_eml(b"<p>We approve.</p>", b"Content-Type: text/ html; charset=utf-8")
+    )
+
+    assert cli.main([str(eml), "--offline"]) == cli.EXIT_NO_MARKER

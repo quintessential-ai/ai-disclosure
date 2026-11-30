@@ -581,7 +581,10 @@ target, image source, link title or image description changes it.
 
    In an email, the HTML body is the part a MIME reader takes as the body
    when it prefers HTML (the reference implementation uses Python's
-   `EmailMessage.get_body`).
+   `EmailMessage.get_body`). A part whose type has a space in it, such as
+   `text/ html`, is not an HTML part, so a message with no other HTML part
+   has no HTML body: `no_marker`, unless the command reads it again as an
+   HTML body ([Reading the input](#reading-the-input)).
 
    The HTML body's `charset` parameter is read only through the WHATWG
    Encoding Standard's label table: trimmed, ASCII case-insensitive. A label
@@ -601,13 +604,25 @@ target, image source, link title or image description changes it.
    status 2, when the HTML part or any part holding it, the message itself
    included, has more than one `Content-Type` or `Content-Transfer-Encoding`
    field, or one that does not follow RFC 2045's syntax for that field,
-   such as an empty parameter (`;;`). It is also undecodable
-   when such a part's `Content-Type` holds a `"` outside a closed quoted
-   parameter value, writes `charset` more than once (ASCII
+   such as an empty parameter (`;;`); a trailing `;` is accepted. It is
+   also undecodable when such a part's `Content-Type` holds a `"` outside a
+   closed quoted parameter value, writes `charset` more than once (ASCII
    case-insensitive), splits the charset into RFC 2231 continuations
-   (`charset*0`), or names more than one `boundary` parameter. A malformed
-   header field of another kind, such as `Subject` or `Date`, does not stop
-   the check.
+   (`charset*0`), or names more than one `boundary` parameter. The same
+   holds when any part has more than one `Content-Disposition` field, or one
+   that does not follow RFC 2183's syntax: a disposition type, then
+   `; name=value` parameters, each value a token or a quoted string (a
+   trailing `;` is accepted). That field decides whether a reader shows the
+   part or offers it as an attachment. A malformed header field of another
+   kind, such as `Subject` or `Date`, does not stop the check.
+
+   The HTML part's transfer encoding is undone strictly, and so is that of
+   any part holding it. A quoted-printable body is undecodable, exit status
+   2, when an `=` is followed by anything other than two hex digits, CRLF or
+   LF, or when it holds a CR not followed by LF. A base64 body is
+   undecodable when, once CR, LF, space and tab are removed, it holds a
+   character outside the base64 alphabet, an `=` before its end, or padding
+   that does not complete its last group of four characters.
 
    Every other leaf part a reader may see is also content outside the
    original container: any part that is not marked
@@ -946,7 +961,7 @@ Exit status:
 | --- | --- |
 | 0 | `verified` |
 | 1 | `no_marker` |
-| 2 | The message or key set could not be read (missing file, undecodable charset or MIME header fields, input nested too deeply, malformed JWKS, key set not fetched), or `unparseable` |
+| 2 | The message or key set could not be read (missing file, undecodable charset, transfer encoding or MIME header fields, input nested too deeply, malformed JWKS, key set not fetched), or `unparseable` |
 | 3 | `ai_marked_unverified` or `quoted_only` |
 | 4 | `verified_with_unmarked_content`, which includes every verified PDF and a verified Office file with bytes its marker does not cover |
 

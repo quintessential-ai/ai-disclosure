@@ -93,6 +93,8 @@ def meta_attributes(text: str) -> Iterator[list[tuple[str, str]]]:
 
     Tags are walked as the prescan walks them: a comment, and the attributes
     of any other tag, are skipped, so a ``meta`` inside them is not read.
+    The walk stops at a tag the text ends inside: the prescan then runs out
+    of bytes and gives up, and a parser drops a tag cut off at the end.
     """
     position = 0
     end = len(text)
@@ -103,13 +105,19 @@ def meta_attributes(text: str) -> Iterator[list[tuple[str, str]]]:
                 return
             position = close + 3
         elif _META.match(text, position):
-            attributes, position = _attributes(text, position + 5)
+            attributes, after = _attributes(text, position + 5)
+            if after is None:
+                return
             yield attributes
+            position = after
         elif _ASCII_LETTER.match(text, position + 1) or (
             text.startswith("</", position) and _ASCII_LETTER.match(text, position + 2)
         ):
             name_end = _TAG_NAME_END.search(text, position + 1)
-            position = _attributes(text, name_end.start() if name_end else end)[1]
+            after = _attributes(text, name_end.start() if name_end else end)[1]
+            if after is None:
+                return
+            position = after
         elif text.startswith(("<!", "</", "<?"), position):
             close = text.find(">", position + 1)
             if close < 0:
@@ -119,12 +127,15 @@ def meta_attributes(text: str) -> Iterator[list[tuple[str, str]]]:
             position += 1
 
 
-def _attributes(text: str, position: int) -> tuple[list[tuple[str, str]], int]:
-    """The attributes from ``position`` to the tag's end, and the position after it."""
+def _attributes(text: str, position: int) -> tuple[list[tuple[str, str]], int | None]:
+    """The attributes from ``position`` to the tag's end, and the position after its ``>``.
+
+    The position is None when the text ends before the ``>``.
+    """
     attributes: list[tuple[str, str]] = []
     while (match := _ATTRIBUTE.match(text, position)) is not None:
         if match["open"] is not None:
-            return attributes, len(text)
+            return attributes, None
         value = match["dq"] if match["dq"] is not None else match["sq"]
         if value is None:
             value = match["uq"] or ""
@@ -132,7 +143,10 @@ def _attributes(text: str, position: int) -> tuple[list[tuple[str, str]], int]:
             (match["name"].translate(_ASCII_LOWER), value.translate(_ASCII_LOWER))
         )
         position = match.end()
-    return attributes, position + 1
+    # No attribute follows: past any spaces and slashes, a ">" or the end.
+    while position < len(text) and text[position] in "\t\n\f\r /":
+        position += 1
+    return attributes, position + 1 if position < len(text) else None
 
 
 def _meta_encoding(attributes: list[tuple[str, str]]) -> str | None:
