@@ -2131,3 +2131,33 @@ def test_a_claim_the_terminal_cannot_show_is_escaped(
     written = stdout.buffer.getvalue().decode("ascii")
     assert code == cli.EXIT_VERIFIED
     assert "\\xd6l\\xe7\\xfc \\xc5g\\xe5rd Test" in written
+
+
+def _docx_token(docx: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(docx)) as zf:
+        return _fixture_token({"docProps/custom.xml": zf.read("docProps/custom.xml")})
+
+
+def _docx_with_token(docx: bytes, token: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(docx)) as zf:
+        parts = {name: zf.read(name) for name in zf.namelist()}
+    return _zip(_with_token(parts, token))
+
+
+@pytest.mark.parametrize(
+    "pad", ["\xa0", "\u3000", "\u2028"], ids=["nbsp", "ideographic", "line-sep"]
+)
+def test_an_office_token_padded_with_unicode_whitespace_does_not_verify(
+    docx: bytes, pad: str
+) -> None:
+    token = _docx_token(docx)
+
+    _assert_one_malformed_file_token(_docx_with_token(docx, f"{pad}{token}{pad}"))
+
+
+def test_an_office_token_padded_with_token_whitespace_verifies(docx: bytes) -> None:
+    token = _docx_token(docx)
+
+    report = detect_file(_docx_with_token(docx, f" \t\n{token}\n "), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED

@@ -22,6 +22,7 @@ import re
 import zipfile
 from dataclasses import dataclass, field, replace
 from email import message_from_bytes, policy
+from email.message import Message
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree
@@ -33,6 +34,7 @@ from ai_disclosure_verify.canonical import (
     ContentRegion,
     DocumentScan,
     UnparseableHtmlError,
+    label_encoding,
     scan_html,
 )
 from ai_disclosure_verify.files import (
@@ -411,6 +413,8 @@ def detect_html(
     return _detect_html(
         document,
         keys,
+        # The same characters, still undecoded, for the encoding prescan.
+        raw=document.encode("utf-8", errors="surrogatepass"),
         header_token=header_token,
         ai_generated_header=ai_generated_header,
     )[0]
@@ -420,12 +424,17 @@ def _detect_html(
     document: str,
     keys: Mapping[str, Ed25519PublicKey] | None,
     *,
+    raw: bytes | None,
     header_token: str | None,
     ai_generated_header: str | None,
 ) -> tuple[DetectionReport, ContentRegion | None]:
-    """``detect_html``'s report, with the original's content container if any."""
+    """``detect_html``'s report, with the original's content container if any.
+
+    ``raw`` is the undecoded document when a ``meta`` in it can decide how a
+    browser decodes it; None when a MIME charset decides.
+    """
     try:
-        scan = scan_html(document)
+        scan = scan_html(document, raw)
     except UnparseableHtmlError as exc:
         return DetectionReport((), ai_generated_header, unparseable=str(exc)), None
     findings: list[Finding] = []
@@ -511,8 +520,9 @@ def detect_message(
     specification's Verifying a message, step 7, sets out which parts count.
 
     Raises:
-        MessageDecodeError: The HTML part declares a charset Python cannot
-            decode, or the message nests parts too deeply to parse.
+        MessageDecodeError: The HTML part declares a charset other than
+            UTF-8 or windows-1252, or the message nests parts too deeply to
+            parse.
 
     """
     return _detect_message(raw, keys)[0]
@@ -525,10 +535,10 @@ def _detect_message(
     try:
         message = message_from_bytes(raw, policy=policy.default)
         body = message.get_body(preferencelist=("html",))
-        document = _html_part_text(body) if body is not None else ""
+        document, raw_html = _html_part_text(body) if body is not None else ("", None)
         others = _other_parts(message, body)
     except (LookupError, ValueError) as exc:
-        # A charset the codec registry cannot decode the part with.
+        # A charset the checker does not read the part in.
         msg = f"cannot decode the HTML part: {exc}"
         raise MessageDecodeError(msg) from exc
     except RecursionError as exc:
@@ -539,6 +549,7 @@ def _detect_message(
     report, region = _detect_html(
         document,
         keys,
+        raw=raw_html,
         header_token=str(header_token).strip(TOKEN_WHITESPACE)
         if header_token is not None
         else None,
@@ -549,29 +560,13 @@ def _detect_message(
     return report, body is not None
 
 
-# The WHATWG Encoding Standard's labels for windows-1252, the encoding a
-# browser uses for each, US-ASCII and ISO-8859-1 among them.
-_WINDOWS_1252_LABELS = frozenset(
-    {
-        "ansi_x3.4-1968",
-        "ascii",
-        "cp1252",
-        "cp819",
-        "csisolatin1",
-        "ibm819",
-        "iso-8859-1",
-        "iso-ir-100",
-        "iso8859-1",
-        "iso88591",
-        "iso_8859-1",
-        "iso_8859-1:1987",
-        "l1",
-        "latin1",
-        "us-ascii",
-        "windows-1252",
-        "x-cp1252",
-    }
-)
+# Control characters a MIME parser may skip in a header but a mail reader
+# need not; tab, CR and LF fold a header.
+_HEADER_CONTROL = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_ASCII_CHARSETS = frozenset({"", "us-ascii", "utf-8"})
+_UTF8_BOM = b"\xef\xbb\xbf"
+_UTF16_BOMS = (b"\xfe\xff", b"\xff\xfe")
 # windows-1252 as WHATWG defines it: the five bytes Python's codec leaves
 # undefined read as the C1 controls of the same value.
 _WINDOWS_1252 = str.maketrans(
@@ -583,14 +578,85 @@ _WINDOWS_1252 = str.maketrans(
 )
 
 
-def _html_part_text(part: MIMEPart) -> str:
-    """The HTML part's text, decoded as a browser decodes its declared charset."""
-    charset = part.get_content_charset()
-    if charset is not None and charset.strip() in _WINDOWS_1252_LABELS:
+def _html_part_text(part: MIMEPart) -> tuple[str, bytes | None]:
+    """The HTML part's text, decoded as a browser decodes its declared charset.
+
+    Without a charset, also the part's bytes: a ``meta`` in them can decide
+    how a browser decodes it.
+
+    Raises:
+        LookupError: The part declares a charset other than UTF-8 or
+            windows-1252, or declares it in a way readers may take
+            differently.
+
+    """
+    if part.get_param("charset") is None:
         payload = part.get_payload(decode=True)
-        raw = payload if isinstance(payload, bytes) else b""
-        return raw.decode("latin-1").translate(_WINDOWS_1252)
-    return part.get_content()
+        return part.get_content(), payload if isinstance(payload, bytes) else b""
+    label = _charset_label(part)
+    encoding = label_encoding(label)
+    if encoding is None:
+        msg = (
+            f"charset {label!r} is not a label the WHATWG Encoding Standard"
+            " maps to UTF-8 or windows-1252"
+        )
+        raise LookupError(msg)
+    payload = part.get_payload(decode=True)
+    raw = payload if isinstance(payload, bytes) else b""
+    # A browser reads a byte order mark before the declared charset.
+    if raw.startswith(_UTF8_BOM):
+        return raw[len(_UTF8_BOM) :].decode("utf-8", errors="replace"), None
+    if raw.startswith(_UTF16_BOMS):
+        msg = "the part starts with a UTF-16 byte order mark"
+        raise LookupError(msg)
+    if encoding == "utf-8":
+        return raw.decode("utf-8", errors="replace"), None
+    return raw.decode("latin-1").translate(_WINDOWS_1252), None
+
+
+def _charset_label(part: MIMEPart) -> str:
+    """The part's charset parameter as written, without Unicode normalisation.
+
+    The default policy can rewrite a non-ASCII parameter (KELVIN SIGN to
+    "K"), so the header is read again as raw text.
+
+    Raises:
+        LookupError: The Content-Type header holds a character outside
+            printable ASCII, or more than one charset parameter, or encodes
+            the parameter in a charset other than ASCII or UTF-8.
+
+    """
+    raw = next(
+        (
+            str(value)
+            for name, value in part.raw_items()
+            if name.translate(_ASCII_LOWER) == "content-type"
+        ),
+        "",
+    )
+    if not raw.isascii() or _HEADER_CONTROL.search(raw):
+        msg = (
+            "the Content-Type header holds a character outside printable"
+            f" ASCII: {raw!r}"
+        )
+        raise LookupError(msg)
+    header = Message()
+    header["Content-Type"] = raw
+    labels = [
+        value for name, value in header.get_params(failobj=[])[1:] if name == "charset"
+    ]
+    if len(labels) != 1:
+        msg = "the Content-Type header does not declare exactly one charset"
+        raise LookupError(msg)
+    label = labels[0]
+    if isinstance(label, tuple):
+        # RFC 2231: (charset, language, value). Only an ASCII value in an
+        # ASCII-compatible charset reads the same to every reader.
+        charset, _, label = label
+        if (charset or "").translate(_ASCII_LOWER) not in _ASCII_CHARSETS:
+            msg = f"the charset parameter is encoded in {charset!r}"
+            raise LookupError(msg)
+    return label
 
 
 def _other_parts(message: MIMEPart, body: MIMEPart | None) -> list[MIMEPart]:
@@ -674,12 +740,25 @@ def _detect_file(
         return _detect_ooxml(data, keys)
     # An editor may put a UTF-8 byte-order mark before the markup.
     if text.startswith(b"<"):
-        return detect_html(data.decode("utf-8-sig", errors="replace"), keys)
+        return _detect_html_file(data, keys)
     if _HEADER_FIELD.match(text):
         return _detect_header_led(data, text, keys)
     if _HTML_TAG.search(text):
-        return detect_html(data.decode("utf-8-sig", errors="replace"), keys)
+        return _detect_html_file(data, keys)
     return detect_message(text, keys)
+
+
+def _detect_html_file(
+    data: bytes, keys: Mapping[str, Ed25519PublicKey] | None
+) -> DetectionReport:
+    """A bare HTML document, read as UTF-8 and prescanned as a browser would."""
+    return _detect_html(
+        data.decode("utf-8-sig", errors="replace"),
+        keys,
+        raw=data,
+        header_token=None,
+        ai_generated_header=None,
+    )[0]
 
 
 def _detect_header_led(
@@ -692,7 +771,7 @@ def _detect_header_led(
     report, has_html = _detect_message(text, keys)
     if has_html or report.verdict is not Verdict.NONE or not _HTML_TAG.search(text):
         return report
-    as_html = detect_html(data.decode("utf-8-sig", errors="replace"), keys)
+    as_html = _detect_html_file(data, keys)
     if as_html.findings or (
         as_html.unparseable is not None and _MARKER_ATTRIBUTE.search(text)
     ):
@@ -798,7 +877,7 @@ def _check_token(
     carrier: Carrier,
     placement: Placement,
 ) -> Finding:
-    if value.lstrip().startswith("{"):
+    if value.lstrip(TOKEN_WHITESPACE).startswith("{"):
         return _legacy_finding(value, carrier, placement)
     try:
         token = decode_compact(value)

@@ -40,6 +40,7 @@ from html5lib._tokenizer import HTMLTokenizer
 from html5lib.constants import tableInsertModeElements, tokenTypes
 
 from ai_disclosure_verify.jws import MalformedTokenError, b64url_encode, decode_compact
+from ai_disclosure_verify.prescan import meta_attributes, sniffed_encoding
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -136,6 +137,9 @@ _TEXT_WHITESPACE = re.compile(
 )
 _ASCII_WHITESPACE = frozenset("\t\n\f\r ")
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
+# ESC, SO and SI switch a stateful encoding such as ISO-2022-JP: a browser
+# that reads the body in one hides or changes text the checker reads.
+_SHIFT_CHARACTERS = re.compile(r"[\x0e\x0f\x1b]")
 # WHATWG URL preprocessing: trim C0 controls and spaces, drop tab and newline.
 _URL_EDGES = "".join(chr(c) for c in range(0x21))
 _URL_TAB_OR_NEWLINE = re.compile(r"[\t\n\r]")
@@ -346,23 +350,38 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
     if schemes is not None:
         return _scheme_allowed(value, schemes)
     if tag == "meta" and name == "http-equiv":
-        return value.strip().lower() == "content-type"
+        return _ascii_folded(value) == "content-type"
     # A browser decodes a body that declares another charset differently from
     # the checker, which reads it as UTF-8 text.
     if tag == "meta" and name == "charset":
-        return _is_utf8_label(value)
+        return label_encoding(value) == "utf-8"
     if tag == "meta" and name == "content":
-        declared = _CONTENT_CHARSET.search(value)
-        return declared is None or _is_utf8_label(
-            next(group for group in declared.groups() if group is not None)
-        )
+        return _content_allowed(value)
     # On the root or the body, a direction applies to the whole message.
     if tag in ("html", "body") and name == "dir":
-        return value.strip().lower() == "ltr"
+        return _ascii_folded(value) == "ltr"
     return True
 
 
-# The WHATWG Encoding Standard's labels for UTF-8.
+def _content_allowed(value: str) -> bool:
+    """A meta ``content`` with ASCII parameter names and no charset but UTF-8."""
+    if not all(segment.partition("=")[0].isascii() for segment in value.split(";")):
+        return False
+    declared = content_charsets(value)
+    return not declared or (
+        len(declared) == 1 and label_encoding(declared[0]) == "utf-8"
+    )
+
+
+def content_charsets(value: str) -> list[str]:
+    """The labels of every ``charset`` parameter in a content-type value."""
+    return [
+        next(group for group in match.groups() if group is not None)
+        for match in _CONTENT_CHARSET.finditer(value)
+    ]
+
+
+# The WHATWG Encoding Standard's labels for UTF-8 and for windows-1252.
 _UTF8_LABELS = frozenset(
     {
         "unicode-1-1-utf-8",
@@ -373,30 +392,67 @@ _UTF8_LABELS = frozenset(
         "x-unicode20utf8",
     }
 )
+_WINDOWS_1252_LABELS = frozenset(
+    {
+        "ansi_x3.4-1968",
+        "ascii",
+        "cp1252",
+        "cp819",
+        "csisolatin1",
+        "ibm819",
+        "iso-8859-1",
+        "iso-ir-100",
+        "iso8859-1",
+        "iso88591",
+        "iso_8859-1",
+        "iso_8859-1:1987",
+        "l1",
+        "latin1",
+        "us-ascii",
+        "windows-1252",
+        "x-cp1252",
+    }
+)
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-# The charset parameter of a content-type value, as HTML extracts it from a meta.
+# The charset parameter of a content-type value, as HTML extracts it from a
+# meta. ASCII only: under Unicode case folding "charſet" matches.
 _CONTENT_CHARSET = re.compile(
     r"""charset[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r ;]+))""",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
-def _is_utf8_label(label: str) -> bool:
-    """``label``, trimmed of ASCII whitespace and ASCII case-insensitive, names UTF-8."""
-    return label.strip("\t\n\f\r ").translate(_ASCII_LOWER) in _UTF8_LABELS
+def _ascii_folded(value: str) -> str:
+    """``value`` trimmed of ASCII whitespace, with only A-Z lower-cased."""
+    return value.strip("\t\n\f\r ").translate(_ASCII_LOWER)
+
+
+def label_encoding(label: str) -> Literal["utf-8", "windows-1252"] | None:
+    """The encoding the WHATWG Encoding Standard maps ``label`` to, when it is UTF-8 or windows-1252.
+
+    The label is trimmed of ASCII whitespace and compared ASCII
+    case-insensitively, as the standard's "get an encoding" does. Any other
+    label, known to the standard or not, gives None.
+    """
+    folded = _ascii_folded(label)
+    if folded in _UTF8_LABELS:
+        return "utf-8"
+    if folded in _WINDOWS_1252_LABELS:
+        return "windows-1252"
+    return None
 
 
 def _scheme_allowed(value: str, schemes: frozenset[str]) -> bool:
     """The URL, and a Safe Links target it wraps, has a scheme in ``schemes``."""
     url = _preprocess_url(value)
     match = _SCHEME.match(url)
-    if match is None or match.group(1).lower() not in schemes:
+    if match is None or match.group(1).translate(_ASCII_LOWER) not in schemes:
         return False
     target = _safelinks_target(url)
     if target is None:
         return True
     match = _SCHEME.match(_preprocess_url(target))
-    return match is not None and match.group(1).lower() in schemes
+    return match is not None and match.group(1).translate(_ASCII_LOWER) in schemes
 
 
 def _attribute_items(tag: str, attributes: Mapping[str, str]) -> list[tuple[str, str]]:
@@ -509,17 +565,16 @@ def _serialise_http_url(url: str) -> str | None:
     match = _SPECIAL_AUTHORITY.match(url)
     if match is None or "\\" in url:
         return None
-    scheme = match.group(1).lower()
+    scheme = match.group(1).translate(_ASCII_LOWER)
     if scheme not in _DEFAULT_PORTS:
         return None
     authority, rest = match.group(2), match.group(3)
     userinfo, at, host_port = authority.rpartition("@")
     host, colon, port_text = host_port.partition(":")
-    # ASCII before lower case: str.lower maps some non-ASCII letters to ASCII
-    # ones (KELVIN SIGN to "k"), and a non-ASCII host is kept as written.
+    # A non-ASCII host is kept as written.
     if not host or not host.isascii():
         return None
-    host = host.lower()
+    host = host.translate(_ASCII_LOWER)
     if not _host_handled(host):
         return None
     port = ""
@@ -572,12 +627,12 @@ def _serialise_path(path: str) -> str:
     for index, raw in enumerate(segments):
         segment = _percent_encode(raw, _PATH_SET)
         last = index == len(segments) - 1
-        if segment.lower() in _DOUBLE_DOT:
+        if segment.translate(_ASCII_LOWER) in _DOUBLE_DOT:
             if out:
                 out.pop()
             if last:
                 out.append("")
-        elif segment.lower() in _SINGLE_DOT:
+        elif segment.translate(_ASCII_LOWER) in _SINGLE_DOT:
             if last:
                 out.append("")
         else:
@@ -668,7 +723,8 @@ class Violation:
 
     ``name`` is an element (``style``), an element's attribute
     (``p[style]``), or one of ``#comment``, ``#foster-parented``,
-    ``#text-in-head`` and ``#content-not-in-body``.
+    ``#text-in-head``, ``#content-not-in-body``, ``#conflicting-charset``,
+    ``#escape-character`` and ``#prescan-charset``.
     """
 
     name: str
@@ -713,8 +769,12 @@ class DocumentScan:
         ) or any(order != own_block for order in self.hidden_blocks)
 
 
-def scan_html(document: str) -> DocumentScan:
+def scan_html(document: str, raw: bytes | None = None) -> DocumentScan:
     """Parse ``document`` as HTML5 and walk the whole tree once.
+
+    ``raw`` is the undecoded document when a ``meta`` in it can decide its
+    encoding: an encoding other than UTF-8 that a browser sniffs from it is
+    ``#prescan-charset``.
 
     Raises:
         UnparseableHtmlError: The document is over one of the caps
@@ -724,7 +784,18 @@ def scan_html(document: str) -> DocumentScan:
 
     """
     root, fostered = _parse_document(document, _TreeBuilder)
-    return _scan(root, fostered)
+    scan = _scan(root, fostered)
+    if raw is not None and sniffed_encoding(raw) not in (None, "utf-8"):
+        scan.violations.append(Violation(name="#prescan-charset", containers=()))
+    # The parser decodes a character reference the prescan reads as written,
+    # and past the prescan's 1024 bytes a browser may still act on a meta.
+    # Read without a parser, as the prescan reads tags: a meta it skips, in
+    # a comment or another tag's attribute, is not checked here.
+    for attributes in meta_attributes(document):
+        for name, value in attributes:
+            if name in ("charset", "content") and "&" in value:
+                scan.violations.append(Violation(name=f"meta[{name}]", containers=()))
+    return scan
 
 
 def _scan(root: Element, fostered: list[Element]) -> DocumentScan:
@@ -777,14 +848,16 @@ def _preprocess_url(value: str) -> str:
 
 def _safelinks_target(url: str) -> str | None:
     """The ``url`` parameter of a strictly valid Safe Links URL, else None."""
-    if url[:8].lower() != "https://":
+    if url[:8].translate(_ASCII_LOWER) != "https://":
         return None
     rest = url[8:]
     host_end = min((i for i in map(rest.find, "/?#") if i >= 0), default=len(rest))
     host = rest[:host_end]
     # The pattern admits no backslash, "@", ":", "%" or non-ASCII character,
     # so userinfo, ports, percent-encoding and IDNA tricks all fail it.
-    if not host.isascii() or not _SAFELINKS_HOST.fullmatch(host.lower()):
+    if not host.isascii() or not _SAFELINKS_HOST.fullmatch(
+        host.translate(_ASCII_LOWER)
+    ):
         return None
     query = rest[host_end:].partition("#")[0].partition("?")[2]
     for name, value in parse_qsl(query, keep_blank_values=True):
@@ -834,6 +907,7 @@ class _Walker:
         self._open: list[tuple[ContentRegion, Element]] = []
         self._blockquotes: list[Element] = []
         self._seen_content = False
+        self._charsets: set[str] = set()
 
     def walk(self, root: Element) -> None:
         """Walk ``root``; iterative, so a deeply nested message cannot exhaust the stack."""
@@ -871,6 +945,9 @@ class _Walker:
         local = tag.rpartition("}")[2]
         html_element = not tag.startswith("{")
         self._enter(element, local, context, html_element=html_element)
+        for value in element.attrib.values():
+            if _SHIFT_CHARACTERS.search(value):
+                self._violation("#escape-character")
         if self._check(element, local, context, html_element=html_element):
             outermost = self._open[0][0].mid if self._open else None
             self.elements[outermost] = self.elements.get(outermost, 0) + 1
@@ -935,7 +1012,20 @@ class _Walker:
                 continue
             if container or not attribute_allowed(local, name, value):
                 self._violation(f"{local}[{name}]")
+        if local == "meta":
+            self._declare_charsets(attributes)
         return content
+
+    def _declare_charsets(self, attributes: dict[str, str]) -> None:
+        """Record a meta's charset declarations; two encodings is a violation."""
+        labels = content_charsets(attributes.get("content", ""))
+        if "charset" in attributes:
+            labels.append(attributes["charset"])
+        conflicted = len(self._charsets) > 1
+        for label in labels:
+            self._charsets.add(label_encoding(label) or _ascii_folded(label))
+        if len(self._charsets) > 1 and not conflicted:
+            self._violation("#conflicting-charset")
 
     def _is_marker_block(self, element: Element, attributes: dict[str, str]) -> bool:
         """True for a hidden block in its issued shape.
@@ -1004,6 +1094,8 @@ class _Walker:
         self.violations.append(Violation(name=name, containers=containers))
 
     def _text(self, text: str, context: _Context) -> None:
+        if _SHIFT_CHARACTERS.search(text):
+            self._violation("#escape-character")
         # Text under an element other than head or title is reported with
         # that element.
         if (
