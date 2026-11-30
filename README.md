@@ -18,7 +18,7 @@ that the labelled text has not been changed.
 ## How to check a message
 
 Save the message as an `.eml` file (most mail clients offer "Save as" or "Download message").
-Then, with Python 3.12 or later:
+Then, with Python 3.12.13 or later:
 
 ```
 git clone https://github.com/quintessential-ai/ai-disclosure
