@@ -70,8 +70,14 @@ def check_key_set(document: object) -> list[str]:
             problems.append(f"{name}: 'use' must be 'sig', got {entry.get('use')!r}")
         if entry.get("alg") != "EdDSA":
             problems.append(f"{name}: 'alg' must be 'EdDSA', got {entry.get('alg')!r}")
-        if not isinstance(kid, str) or not kid:
+        if "kid" not in entry:
             problems.append(f"{name}: missing 'kid'")
+            continue
+        if not isinstance(kid, str):
+            problems.append(f"{name}: 'kid' is not a string")
+            continue
+        if not kid:
+            problems.append(f"{name}: 'kid' is empty, and an empty kid names no key")
             continue
         if kid in seen:
             problems.append(f"{name}: duplicate kid")
@@ -84,7 +90,12 @@ def check_key_set(document: object) -> list[str]:
             problems.append(f"{name}: 'x' is not a canonical Ed25519 public key")
             continue
         if kid not in keys and kid not in repeated:
-            problems.append(f"{name}: checkers would skip this entry")
+            key_ops = entry.get("key_ops", ["verify"])
+            if not isinstance(key_ops, list) or "verify" not in key_ops:
+                reason = "'key_ops' is not a list that includes 'verify'"
+            else:
+                reason = "see the problems above"
+            problems.append(f"{name}: checkers would skip this entry: {reason}")
         expected = jwk_thumbprint(public)
         if kid != expected:
             problems.append(f"{name}: kid is not the RFC 7638 thumbprint {expected}")

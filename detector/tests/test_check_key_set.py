@@ -125,7 +125,8 @@ def test_entry_checkers_would_skip_fails(tmp_path: Path, capsys) -> None:
     assert code == 1
     (problem,) = out.err.splitlines()
     assert problem.endswith(
-        f"key 0 (kid {entry['kid']!r}): checkers would skip this entry"
+        f"key 0 (kid {entry['kid']!r}): checkers would skip this entry: "
+        "'key_ops' is not a list that includes 'verify'"
     )
 
 
@@ -135,6 +136,22 @@ def test_missing_kid_fails(tmp_path: Path, capsys) -> None:
     code, out = run(tmp_path, {"keys": [entry]}, capsys)
     assert code == 1
     assert "key 0 (kid None): missing 'kid'" in out.err
+
+
+@pytest.mark.parametrize(
+    ("kid", "message"),
+    [
+        ("", "key 0 (kid ''): 'kid' is empty, and an empty kid names no key"),
+        (7, "key 0 (kid 7): 'kid' is not a string"),
+    ],
+)
+def test_empty_or_non_string_kid_fails(
+    tmp_path: Path, capsys, kid: object, message: str
+) -> None:
+    entry = good_entry() | {"kid": kid}
+    code, out = run(tmp_path, {"keys": [entry]}, capsys)
+    assert code == 1
+    assert message in out.err
 
 
 def test_non_object_entry_fails(tmp_path: Path, capsys) -> None:
