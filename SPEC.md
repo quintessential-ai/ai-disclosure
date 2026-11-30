@@ -231,17 +231,35 @@ other element in `head`.
 `originalsrc` and `shash` on `a` are ignored: never a violation, and not part
 of the digest.
 
-**Sniffed charset.** When no MIME charset decides how a browser decodes the
-document (a bare HTML file, or an email HTML part without a `charset`
-parameter), the verifier sniffs its bytes as the HTML Standard does: a byte
-order mark, then the prescan of the first 1024 bytes, which reads `meta`
+**Reading the bytes.** A bare HTML file, or an email's HTML part after its
+transfer encoding is undone, is decoded once, by the first of: a byte order
+mark, the MIME `charset` (step 7 of [Verifying a message](#verifying-a-message)),
+the HTML Standard's prescan of the first 1024 bytes, which reads `meta`
 attributes as written and decodes no character reference. An encoding other
-than UTF-8 found this way is a violation, `#prescan-charset`.
+than UTF-8 found by the prescan is a violation, `#prescan-charset`. An HTML
+body given as text, already decoded, is read as UTF-8; its UTF-8 encoding is
+prescanned and searched for shift characters, and the two rules below on
+undeclared and invalid bytes do not apply to it.
 
-**Shift characters.** Text or an attribute value holding ESC (U+001B), SO
-(U+000E) or SI (U+000F) is a violation, `#escape-character`. These switch a
-stateful encoding such as ISO-2022-JP: a browser reading the body in one
-hides or changes text the digest covers.
+**Shift characters.** A byte ESC (0x1B), SO (0x0E) or SI (0x0F) anywhere in
+the bytes, before any parsing, is a violation, `#escape-character`. These
+switch a stateful encoding such as ISO-2022-JP: a browser reading the body in
+one hides or changes text the digest covers, even from markup the parser
+drops, such as an end tag's attributes or a repeated attribute.
+
+**Undeclared encoding.** When neither a byte order mark, a MIME `charset` nor
+the prescan decides the encoding, a browser falls back to a default that
+depends on its locale. Every byte must then be below 0x80; any other is a
+violation, `#undeclared-encoding`.
+
+**Invalid bytes.** UTF-8 is decoded strictly. A byte sequence UTF-8 does not
+allow is a violation, `#invalid-bytes`; the rest of the document is still
+checked, with U+FFFD in its place. windows-1252 has no invalid bytes.
+
+**Conflicting charset.** When a MIME `charset` decides the encoding, a `meta`
+declaring another encoding is a violation, `#conflicting-charset`: a reader
+that drops the MIME header, such as a browser opening the part saved as a
+file, follows the `meta`.
 
 **URL schemes.** After the preprocessing in [URL items](#url-items) (trim
 C0 controls and spaces; remove tab, LF and CR), a URL's scheme is the text
@@ -573,10 +591,23 @@ target, image source, link title or image description changes it.
    browser: UTF-8 is decoded as UTF-8, UTF-16 is undecodable. Any other
    label, whether the table knows it or not, makes the part undecodable:
    exit status 2. So does a `Content-Type` header that declares a charset
-   and holds a character outside printable ASCII, a second `charset`
-   parameter, or a `charset` parameter encoded (RFC 2231) in a charset other
-   than US-ASCII or UTF-8. A part without a `charset` parameter is read as
-   US-ASCII, each byte outside it as U+FFFD.
+   and holds a character outside printable ASCII, or a `charset` parameter
+   encoded (RFC 2231) in a charset other than US-ASCII or UTF-8. A part
+   without a `charset` parameter is decoded as in
+   [Reading the bytes](#markup-allowlist).
+
+   Mail readers disagree on which of two header fields counts, and on where
+   a malformed parameter list splits. The message is undecodable, exit
+   status 2, when the HTML part or any part holding it, the message itself
+   included, has more than one `Content-Type` or `Content-Transfer-Encoding`
+   field, or one that does not follow RFC 2045's syntax for that field,
+   such as an empty parameter (`;;`). It is also undecodable
+   when such a part's `Content-Type` holds a `"` outside a closed quoted
+   parameter value, writes `charset` more than once (ASCII
+   case-insensitive), splits the charset into RFC 2231 continuations
+   (`charset*0`), or names more than one `boundary` parameter. A malformed
+   header field of another kind, such as `Subject` or `Date`, does not stop
+   the check.
 
    Every other leaf part a reader may see is also content outside the
    original container: any part that is not marked
@@ -614,7 +645,8 @@ original container, or else the first in the message, as
 `inside:NAME` or `outside:NAME`, with the total count. `NAME` is an element
 (`style`), an element and attribute (`p[style]`), or one of `#comment`,
 `#foster-parented`, `#text-in-head`, `#content-not-in-body`,
-`#conflicting-charset`, `#escape-character` and `#prescan-charset`.
+`#conflicting-charset`, `#escape-character`, `#prescan-charset`,
+`#undeclared-encoding` and `#invalid-bytes`.
 
 ### Earlier marker format
 
@@ -914,7 +946,7 @@ Exit status:
 | --- | --- |
 | 0 | `verified` |
 | 1 | `no_marker` |
-| 2 | The message or key set could not be read (missing file, undecodable charset, input nested too deeply, malformed JWKS, key set not fetched), or `unparseable` |
+| 2 | The message or key set could not be read (missing file, undecodable charset or MIME header fields, input nested too deeply, malformed JWKS, key set not fetched), or `unparseable` |
 | 3 | `ai_marked_unverified` or `quoted_only` |
 | 4 | `verified_with_unmarked_content`, which includes every verified PDF and a verified Office file with bytes its marker does not cover |
 
