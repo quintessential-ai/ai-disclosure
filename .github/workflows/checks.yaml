@@ -16,7 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.14"]
+        include:
+          # ubuntu-latest's own 3.12 is older than the 3.12.13 floor.
+          - python: "3.12"
+            python-version: ">=3.12.13,<3.13"
+          - python: "3.14"
+            python-version: "3.14"
     defaults:
       run:
         working-directory: detector
@@ -28,7 +33,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: detector/uv.lock
-          python-version: ${{ matrix.python }}
+          python-version: ${{ matrix['python-version'] }}
       - name: Tests
         run: uv run --locked pytest
 
@@ -47,7 +52,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: detector/uv.lock
-          python-version: "3.12"
+          python-version: ">=3.12.13,<3.13"
       - name: Lint
         run: uvx ruff@0.12.8 check .
       - name: Format
