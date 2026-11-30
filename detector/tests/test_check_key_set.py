@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import pytest
 from check_key_set import main
@@ -12,6 +15,8 @@ from helpers import golden_jwks, golden_public_key
 
 from ai_disclosure_verify.jws import jwk_thumbprint
 from ai_disclosure_verify.keys import MAX_JWKS_BYTES
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_key_set.py"
 
 
 def good_entry() -> dict[str, Any]:
@@ -178,27 +183,10 @@ def test_a_large_file_fails_before_it_is_read(
     with path.open("wb") as file:
         file.truncate(64 * MAX_JWKS_BYTES)
 
-    opened = Path.open
+    def unread(*_: object) -> bytes:
+        raise AssertionError("read")
 
-    class Unread:
-        """The file, open for its size only."""
-
-        def __init__(self, target: Path) -> None:
-            self._file = opened(target, "rb")
-
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            self._file.close()
-
-        def fileno(self) -> int:
-            return self._file.fileno()
-
-        def read(self, *_: object) -> bytes:
-            raise AssertionError("read")
-
-    monkeypatch.setattr(Path, "open", lambda target, *_: Unread(target))
+    monkeypatch.setattr(os, "read", unread)
     code = main(["check_key_set", str(path)])
 
     assert code == 1
@@ -206,9 +194,52 @@ def test_a_large_file_fails_before_it_is_read(
 
 
 @pytest.mark.skipif(not Path("/dev/zero").exists(), reason="no /dev/zero")
-def test_an_endless_file_fails_after_the_cap(capsys) -> None:
-    """``/dev/zero`` reports no size, so only the bounded read stops it."""
+def test_a_device_is_not_a_regular_file(capsys) -> None:
     code = main(["check_key_set", "/dev/zero"])
 
     assert code == 1
-    assert f"larger than {MAX_JWKS_BYTES} bytes" in capsys.readouterr().err
+    assert "not a regular file" in capsys.readouterr().err
+
+
+def check_in_a_child(path: Path) -> subprocess.CompletedProcess[str]:
+    """Run the check in its own process, so a hang fails the test, not the run."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), str(path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+@pytest.mark.parametrize("through_a_link", [False, True])
+def test_a_pipe_nobody_writes_to_fails_without_waiting(
+    tmp_path: Path, through_a_link: bool
+) -> None:
+    pipe = tmp_path / "jwks.fifo"
+    os.mkfifo(pipe)
+    target = pipe
+    if through_a_link:
+        target = tmp_path / "link.json"
+        target.symlink_to(pipe)
+
+    result = check_in_a_child(target)
+
+    assert result.returncode == 1
+    assert "not a regular file" in result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+def test_a_pipe_with_an_idle_writer_fails_without_waiting(tmp_path: Path) -> None:
+    pipe = tmp_path / "jwks.fifo"
+    os.mkfifo(pipe)
+    # Read-write keeps a writer attached that never sends a byte.
+    holder = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        result = check_in_a_child(pipe)
+    finally:
+        os.close(holder)
+
+    assert result.returncode == 1
+    assert "not a regular file" in result.stderr
