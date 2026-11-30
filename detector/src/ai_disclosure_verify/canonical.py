@@ -347,10 +347,43 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
         return _scheme_allowed(value, schemes)
     if tag == "meta" and name == "http-equiv":
         return value.strip().lower() == "content-type"
+    # A browser decodes a body that declares another charset differently from
+    # the checker, which reads it as UTF-8 text.
+    if tag == "meta" and name == "charset":
+        return _is_utf8_label(value)
+    if tag == "meta" and name == "content":
+        declared = _CONTENT_CHARSET.search(value)
+        return declared is None or _is_utf8_label(
+            next(group for group in declared.groups() if group is not None)
+        )
     # On the root or the body, a direction applies to the whole message.
     if tag in ("html", "body") and name == "dir":
         return value.strip().lower() == "ltr"
     return True
+
+
+# The WHATWG Encoding Standard's labels for UTF-8.
+_UTF8_LABELS = frozenset(
+    {
+        "unicode-1-1-utf-8",
+        "unicode11utf8",
+        "unicode20utf8",
+        "utf-8",
+        "utf8",
+        "x-unicode20utf8",
+    }
+)
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# The charset parameter of a content-type value, as HTML extracts it from a meta.
+_CONTENT_CHARSET = re.compile(
+    r"""charset[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r ;]+))""",
+    re.IGNORECASE,
+)
+
+
+def _is_utf8_label(label: str) -> bool:
+    """``label``, trimmed of ASCII whitespace and ASCII case-insensitive, names UTF-8."""
+    return label.strip("\t\n\f\r ").translate(_ASCII_LOWER) in _UTF8_LABELS
 
 
 def _scheme_allowed(value: str, schemes: frozenset[str]) -> bool:
