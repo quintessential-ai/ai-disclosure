@@ -112,3 +112,19 @@ def test_meta_attributes_are_read_as_written():
 )
 def test_the_content_charset_is_extracted_as_html_does(value, label):
     assert content_charset(value) == label
+
+
+_BIG5 = b"<meta charset=big5>"
+
+
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [(1024 - len(_BIG5), "big5"), (1024, None)],
+    ids=["ends-at-byte-1024", "starts-at-byte-1025"],
+)
+def test_the_prescan_reads_the_first_1024_bytes_only(
+    start: int, expected: str | None
+) -> None:
+    data = b" " * start + _BIG5
+
+    assert sniffed_encoding(data) == expected

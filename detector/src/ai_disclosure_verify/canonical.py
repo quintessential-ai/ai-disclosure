@@ -40,7 +40,7 @@ from html5lib._tokenizer import HTMLTokenizer
 from html5lib.constants import tableInsertModeElements, tokenTypes
 
 from ai_disclosure_verify.jws import MalformedTokenError, b64url_encode, decode_compact
-from ai_disclosure_verify.prescan import meta_attributes, sniffed_encoding
+from ai_disclosure_verify.prescan import meta_attributes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -137,9 +137,6 @@ _TEXT_WHITESPACE = re.compile(
 )
 _ASCII_WHITESPACE = frozenset("\t\n\f\r ")
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f]")
-# ESC, SO and SI switch a stateful encoding such as ISO-2022-JP: a browser
-# that reads the body in one hides or changes text the checker reads.
-_SHIFT_CHARACTERS = re.compile(r"[\x0e\x0f\x1b]")
 # WHATWG URL preprocessing: trim C0 controls and spaces, drop tab and newline.
 _URL_EDGES = "".join(chr(c) for c in range(0x21))
 _URL_TAB_OR_NEWLINE = re.compile(r"[\t\n\r]")
@@ -724,7 +721,8 @@ class Violation:
     ``name`` is an element (``style``), an element's attribute
     (``p[style]``), or one of ``#comment``, ``#foster-parented``,
     ``#text-in-head``, ``#content-not-in-body``, ``#conflicting-charset``,
-    ``#escape-character`` and ``#prescan-charset``.
+    ``#escape-character``, ``#prescan-charset``, ``#undeclared-encoding``
+    and ``#invalid-bytes``.
     """
 
     name: str
@@ -769,12 +767,11 @@ class DocumentScan:
         ) or any(order != own_block for order in self.hidden_blocks)
 
 
-def scan_html(document: str, raw: bytes | None = None) -> DocumentScan:
+def scan_html(document: str, encoding: str | None = None) -> DocumentScan:
     """Parse ``document`` as HTML5 and walk the whole tree once.
 
-    ``raw`` is the undecoded document when a ``meta`` in it can decide its
-    encoding: an encoding other than UTF-8 that a browser sniffs from it is
-    ``#prescan-charset``.
+    ``encoding`` is the encoding a MIME charset established for the
+    document: a ``meta`` declaring another is ``#conflicting-charset``.
 
     Raises:
         UnparseableHtmlError: The document is over one of the caps
@@ -784,9 +781,7 @@ def scan_html(document: str, raw: bytes | None = None) -> DocumentScan:
 
     """
     root, fostered = _parse_document(document, _TreeBuilder)
-    scan = _scan(root, fostered)
-    if raw is not None and sniffed_encoding(raw) not in (None, "utf-8"):
-        scan.violations.append(Violation(name="#prescan-charset", containers=()))
+    scan = _scan(root, fostered, encoding)
     # The parser decodes a character reference the prescan reads as written,
     # and past the prescan's 1024 bytes a browser may still act on a meta.
     # Read without a parser, as the prescan reads tags: a meta it skips, in
@@ -798,8 +793,10 @@ def scan_html(document: str, raw: bytes | None = None) -> DocumentScan:
     return scan
 
 
-def _scan(root: Element, fostered: list[Element]) -> DocumentScan:
-    walker = _Walker(fostered)
+def _scan(
+    root: Element, fostered: list[Element], encoding: str | None = None
+) -> DocumentScan:
+    walker = _Walker(fostered, encoding)
     try:
         walker.walk(root)
     except UnparseableHtmlError:
@@ -893,7 +890,7 @@ class _Context:
 class _Walker:
     """Pre-order walk of a parsed document: items, regions, markers and violations."""
 
-    def __init__(self, fostered: list[Element]) -> None:
+    def __init__(self, fostered: list[Element], encoding: str | None = None) -> None:
         self.regions: dict[str, ContentRegion] = {}
         self.markers: list[BodyMarker] = []
         self.items: list[tuple[str, str]] = []
@@ -907,7 +904,8 @@ class _Walker:
         self._open: list[tuple[ContentRegion, Element]] = []
         self._blockquotes: list[Element] = []
         self._seen_content = False
-        self._charsets: set[str] = set()
+        # Encodings declared so far: the MIME charset's, then each meta's.
+        self._charsets: set[str] = {encoding} if encoding is not None else set()
 
     def walk(self, root: Element) -> None:
         """Walk ``root``; iterative, so a deeply nested message cannot exhaust the stack."""
@@ -945,9 +943,6 @@ class _Walker:
         local = tag.rpartition("}")[2]
         html_element = not tag.startswith("{")
         self._enter(element, local, context, html_element=html_element)
-        for value in element.attrib.values():
-            if _SHIFT_CHARACTERS.search(value):
-                self._violation("#escape-character")
         if self._check(element, local, context, html_element=html_element):
             outermost = self._open[0][0].mid if self._open else None
             self.elements[outermost] = self.elements.get(outermost, 0) + 1
@@ -1017,7 +1012,7 @@ class _Walker:
         return content
 
     def _declare_charsets(self, attributes: dict[str, str]) -> None:
-        """Record a meta's charset declarations; two encodings is a violation."""
+        """Record a meta's charset declarations; two encodings, the MIME charset's included, is a violation."""
         labels = content_charsets(attributes.get("content", ""))
         if "charset" in attributes:
             labels.append(attributes["charset"])
@@ -1094,8 +1089,6 @@ class _Walker:
         self.violations.append(Violation(name=name, containers=containers))
 
     def _text(self, text: str, context: _Context) -> None:
-        if _SHIFT_CHARACTERS.search(text):
-            self._violation("#escape-character")
         # Text under an element other than head or title is reported with
         # that element.
         if (

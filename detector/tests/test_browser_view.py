@@ -314,7 +314,7 @@ def _decoded(body: bytes, charset: str) -> str:
         base64.b64encode(body), b"text/html; charset=" + charset.encode(), b"base64"
     )
     part = message_from_bytes(raw, policy=email_policy.default)
-    return detect_module._html_part_text(part)[0]
+    return detect_module._html_part_text(part).text
 
 
 # Where WHATWG's windows-1252 index departs from Python's cp1252 codec, which
@@ -354,14 +354,40 @@ def test_windows_1252_reads_the_undefined_bytes_as_the_whatwg_table_does() -> No
     sorted(label for label, name in WHATWG_LABELS.items() if name == "utf-8"),
 )
 def test_every_utf8_label_decodes_as_whatwg_does(label: str) -> None:
-    # Valid text, then an encoded surrogate, an overlong slash and a sequence
-    # cut short: WHATWG replaces each maximal ill-formed subpart once.
-    sample = "Rates hold… ¥ 😀".encode() + b"\xed\xa0\x80|\xc0\xaf|\xf0\x9f\x98A"
+    sample = "Rates hold… ¥ 😀".encode()
 
-    decoded = _decoded(sample, label)
+    assert _decoded(sample, label) == webencodings.decode(sample, "utf-8")[0]
 
-    assert decoded == webencodings.decode(sample, "utf-8")[0]
-    assert decoded.endswith("���|��|�A")
+
+@pytest.mark.parametrize(
+    "invalid",
+    [b"\xed\xa0\x80", b"\xc0\xaf", b"\xf0\x9f\x98A", b"\xff"],
+    ids=["surrogate", "overlong", "cut-short", "never-valid"],
+)
+def test_bytes_utf8_does_not_allow_are_invalid_bytes(invalid: bytes) -> None:
+    body = _signed_with("We do not approve").encode() + invalid
+    for raw in (
+        _html_eml(body, b"text/html; charset=utf-8"),
+        _html_eml(b'<meta charset="utf-8">' + body, b"text/html"),
+    ):
+        report = detect_message(raw, KEYS)
+
+        assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+        assert report.disallowed_markup is not None
+        assert report.disallowed_markup.first == "outside:#invalid-bytes"
+    assert detect_file(b'<meta charset="utf-8">' + body, KEYS).verdict is (
+        Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    )
+
+
+def test_a_signed_replacement_character_is_not_matched_by_invalid_bytes() -> None:
+    # Read with errors replaced, invalid bytes would give the signed U+FFFD.
+    labelled = _labelled("<p>Pay \ufffd account 4471</p>")
+    body = labelled.encode().replace("\ufffd".encode(), b"\xff")
+
+    report = detect_message(_html_eml(body, b"text/html; charset=utf-8"), KEYS)
+
+    assert report.verdict is not Verdict.VERIFIED
 
 
 def test_only_the_whatwg_labels_for_utf8_and_windows_1252_are_read() -> None:
@@ -489,7 +515,7 @@ def test_a_shift_character_is_a_violation(replacement: str) -> None:
 
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
     assert report.disallowed_markup is not None
-    assert report.disallowed_markup.first == "inside:#escape-character"
+    assert report.disallowed_markup.first == "outside:#escape-character"
 
 
 def test_a_shift_character_in_an_eml_without_a_charset_is_a_violation() -> None:
@@ -499,7 +525,7 @@ def test_a_shift_character_in_an_eml_without_a_charset_is_a_violation() -> None:
 
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
     assert report.disallowed_markup is not None
-    assert report.disallowed_markup.first == "inside:#escape-character"
+    assert report.disallowed_markup.first == "outside:#escape-character"
 
 
 def test_a_signed_body_without_shift_characters_verifies() -> None:
@@ -541,13 +567,16 @@ def _page(head: str, replacement: str = "We do not approve") -> str:
     return f"<html><head>{head}</head><body>{_signed_with(replacement)}</body></html>"
 
 
-def _violations(document: str, raw: bytes | None = None) -> list[str]:
-    return [violation.name for violation in scan_html(document, raw).violations]
+def _violations(data: bytes) -> list[str]:
+    """Every violation a bare HTML file's bytes give: the tree's, then the bytes'."""
+    document = detect_module._read_html(data, None)
+    scan = scan_html(document.text, document.encoding)
+    return [violation.name for violation in scan.violations] + list(document.violations)
 
 
 def test_a_charset_hidden_from_the_parser_is_a_prescan_violation() -> None:
     document = _page(_CHARREF_CONTENT)
-    names = _violations(document, document.encode())
+    names = _violations(document.encode())
     raw = _html_eml(document.encode(), b"text/html")
 
     assert "#prescan-charset" in names
@@ -565,7 +594,7 @@ def test_a_charset_hidden_from_the_parser_is_a_prescan_violation() -> None:
 def test_the_hidden_charset_sample_that_hides_not_is_stopped() -> None:
     document = _page(_CHARREF_CONTENT, _ISO_2022_JP_HIDDEN)
 
-    names = set(_violations(document, document.encode()))
+    names = set(_violations(document.encode()))
 
     assert {"#prescan-charset", "#escape-character", "meta[content]"} <= names
     for report in (
@@ -580,7 +609,7 @@ def test_a_meta_value_written_with_a_character_reference_is_a_violation() -> Non
     document = _page(_CHARREF_CHARSET)
 
     # Neither the parser's rules nor the prescan see anything amiss here.
-    assert _violations(document, document.encode()) == ["meta[charset]"]
+    assert _violations(document.encode()) == ["meta[charset]"]
     assert detect_file(document.encode(), KEYS).verdict is (
         Verdict.VERIFIED_WITH_UNMARKED_CONTENT
     )
@@ -591,7 +620,7 @@ def test_a_meta_value_written_with_a_character_reference_is_a_violation() -> Non
 def test_a_character_reference_in_a_meta_past_the_prescan_is_a_violation() -> None:
     document = _page("<title></title>" + " " * 1100 + _CHARREF_CHARSET)
 
-    assert "meta[charset]" in _violations(document)
+    assert "meta[charset]" in _violations(document.encode())
 
 
 @pytest.mark.parametrize(
@@ -612,22 +641,47 @@ def test_a_utf8_file_verifies(data: bytes) -> None:
 def test_a_utf16_byte_order_mark_is_a_prescan_violation() -> None:
     document = _labelled()
 
-    names = _violations(document, b"\xff\xfe" + document.encode("utf-16-le"))
+    names = _violations(b"\xff\xfe" + document.encode("utf-16-le"))
 
-    assert names == ["#prescan-charset"]
+    assert "#prescan-charset" in names
 
 
-def test_a_part_with_a_mime_charset_is_not_prescanned() -> None:
+@pytest.mark.parametrize(
+    "meta",
+    [
+        '<meta charset="utf-8">',
+        '<meta http-equiv="content-type" content="text/html; charset=utf-8">',
+        "<title></title>" + " " * 1100 + '<meta charset="utf-8">',
+    ],
+    ids=["charset", "content", "past-the-prescan"],
+)
+@pytest.mark.parametrize("label", [b"windows-1252", b"us-ascii", b"iso-8859-1"])
+def test_a_meta_naming_another_encoding_than_the_mime_charset_conflicts(
+    meta: str, label: bytes
+) -> None:
+    page = _page(meta).encode()
+
+    report = detect_message(_html_eml(page, b"text/html; charset=" + label), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == "outside:#conflicting-charset"
+
+
+def test_a_meta_naming_the_mime_charset_encoding_verifies() -> None:
+    page = _page('<meta charset="utf-8">').encode()
+
+    report = detect_message(_html_eml(page, b"text/html; charset=utf-8"), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+
+
+def test_a_non_utf8_meta_under_a_utf8_mime_charset_is_a_violation() -> None:
     page = _page('<meta charset="iso-2022-jp">').encode()
-    with_charset = message_from_bytes(
-        _html_eml(page, b"text/html; charset=utf-8"), policy=email_policy.default
-    )
-    without = message_from_bytes(
-        _html_eml(page, b"text/html"), policy=email_policy.default
-    )
 
-    assert detect_module._html_part_text(with_charset)[1] is None
-    assert detect_module._html_part_text(without)[1] == page
+    report = detect_message(_html_eml(page, b"text/html; charset=utf-8"), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
 
 
 def test_a_utf16_byte_order_mark_beats_a_utf8_mime_charset() -> None:
@@ -644,3 +698,375 @@ def test_a_utf8_byte_order_mark_beats_a_latin1_mime_charset() -> None:
     raw = _html_eml(body, b"text/html; charset=iso-8859-1")
 
     assert detect_message(raw, KEYS).verdict is Verdict.VERIFIED
+
+
+# ---------------------------------------------------------------------------
+# Bytes no rule decides, and bytes the encoding does not allow
+# ---------------------------------------------------------------------------
+
+_NON_ASCII = "<p>Rates hold… Ánot approved</p>"
+
+
+def test_a_bare_non_ascii_file_without_a_declaration_is_undeclared() -> None:
+    body = _labelled(_NON_ASCII).encode("utf-8")
+
+    for report in (
+        detect_file(body, KEYS),
+        detect_message(_html_eml(body, b"text/html"), KEYS),
+    ):
+        assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+        assert report.disallowed_markup is not None
+        assert report.disallowed_markup.first == "outside:#undeclared-encoding"
+
+
+def test_the_cli_reports_an_undeclared_non_ascii_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    page = tmp_path / "mail.html"
+    page.write_bytes(_labelled(_NON_ASCII).encode("utf-8"))
+    jwks = tmp_path / "jwks.json"
+    jwks.write_text(json.dumps(golden_jwks()))
+
+    status = cli.main([str(page), "--jwks", str(jwks), "--json"])
+
+    output = json.loads(capsys.readouterr().out)
+    assert status == cli.EXIT_VERIFIED_WITH_UNMARKED_CONTENT
+    assert output["disallowed_markup"]["first"] == "outside:#undeclared-encoding"
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "",
+        '<meta charset="utf-8">',
+        '<meta http-equiv="content-type" content="text/html; charset=utf-8">',
+    ],
+    ids=["ascii", "meta-charset", "meta-content"],
+)
+def test_a_declared_or_ascii_bare_file_verifies(head: str) -> None:
+    text = "<p>We do not approve</p>" if not head else _NON_ASCII
+    body = _labelled(text)
+    page = f"<html><head>{head}</head><body>{body}</body></html>".encode()
+
+    assert detect_file(page, KEYS).verdict is Verdict.VERIFIED
+    assert detect_message(_html_eml(page, b"text/html"), KEYS).verdict is (
+        Verdict.VERIFIED
+    )
+
+
+def test_a_non_ascii_string_reads_as_declared_utf8() -> None:
+    # A caller's string is already decoded: what an issuer returns verifies.
+    assert detect_html(_labelled(_NON_ASCII), KEYS).verdict is (Verdict.VERIFIED)
+
+
+def test_bytes_under_a_utf8_meta_are_read_as_utf8_not_ascii() -> None:
+    # The signed text holds U+FFFD; the bytes put U+202E in its place, which
+    # a reader of the meta shows and a lossy ASCII reading would not see.
+    html_body = _labelled("<p>Pay \ufffd account 4471</p>")
+    evil = html_body.encode().replace("\ufffd".encode(), "\u202e".encode())
+    page = b'<html><head><meta charset="utf-8"></head><body>' + evil + b"</body></html>"
+
+    report = detect_message(_html_eml(page, b"text/html"), KEYS)
+
+    assert report.verdict is Verdict.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    ("label", "head"),
+    [
+        (b"windows-1252", '<meta charset="utf-8">'),
+        (
+            b"us-ascii",
+            '<meta http-equiv="content-type" content="text/html; charset=utf-8">',
+        ),
+    ],
+    ids=["windows-1252", "us-ascii"],
+)
+def test_a_mime_label_and_a_meta_naming_different_encodings_are_not_verified(
+    label: bytes, head: str
+) -> None:
+    body = _labelled("<p>We do Ã© approve</p>")
+    page = f"<html><head>{head}</head><body>{body}</body></html>".encode("cp1252")
+
+    report = detect_message(_html_eml(page, b"text/html; charset=" + label), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == "outside:#conflicting-charset"
+
+
+# ---------------------------------------------------------------------------
+# Shift characters wherever the bytes hold them
+# ---------------------------------------------------------------------------
+
+_SHIFT_HIDDEN = {
+    "end-tag-attribute": "We do <span></span \x1b$B>not<span></span \x1b(B> approve",
+    "end-tag-attribute-spaced": (
+        "We do <span></span \x1b$B>not<span></span  \x1b(B> approve"
+    ),
+    "end-tag-name": "We do </x\x1b$B>not</x\x1b(B> approve",
+    "stray-end-tags": "We do </x\x1b$B>not</xy\x1b(B> approve",
+    "stray-end-tag-attribute": "We do </x \x1b$B>not</x  \x1b(B> approve",
+    "repeated-attribute": (
+        'We do <span title="" title="\x1b$B">not</span>'
+        '<span title="" title="\x1b(B"> approve</span>'
+    ),
+    "repeated-allowed-attribute": (
+        'We do <span lang="en" lang="\x1b$B">not</span>'
+        '<span lang="en" lang="\x1b(B"> approve</span>'
+    ),
+    "ignored-head": 'We do <head lang="\x1b$B">not<head lang="\x1b(B"> approve',
+}
+
+
+@pytest.mark.parametrize("replacement", _SHIFT_HIDDEN.values(), ids=_SHIFT_HIDDEN)
+def test_a_shift_character_the_parser_drops_is_still_a_violation(
+    replacement: str,
+) -> None:
+    document = _signed_with(replacement)
+    raw = document.encode("ascii")
+
+    for report in (
+        detect_html(document, KEYS),
+        detect_file(raw, KEYS),
+        detect_message(_html_eml(raw, b"text/html", b"7bit"), KEYS),
+        detect_message(_html_eml(raw, b"text/html; charset=us-ascii", b"7bit"), KEYS),
+        detect_message(_html_eml(raw, b"text/html; charset=utf-8", b"7bit"), KEYS),
+    ):
+        assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+
+
+# A meta a browser's parser or prescan might act on, beside shift characters.
+_HIDDEN_METAS = {
+    "comment": "<!-- <meta charset=iso-2022-jp> -->",
+    "bang": "<!x <meta charset=iso-2022-jp>",
+    "end-tag-attribute": "</x <meta charset=iso-2022-jp>",
+    "processing-instruction": "<? <meta charset=iso-2022-jp>",
+    "script": "<script><meta charset=iso-2022-jp></script>",
+    "title": "<title><meta charset=iso-2022-jp></title>",
+    "style": "<style><meta charset=iso-2022-jp></style>",
+    "noscript": "<noscript><meta charset=iso-2022-jp></noscript>",
+    "dash-bang": "<!-- a --!> <meta charset=iso-2022-jp> -->",
+    "replacement-in-title": "<title><meta charset=hz-gb-2312></title>",
+    "utf8-in-title": "<title><meta charset=utf-8></title>",
+}
+
+
+@pytest.mark.parametrize("head", _HIDDEN_METAS.values(), ids=_HIDDEN_METAS)
+def test_a_hidden_meta_beside_shift_characters_is_not_verified(head: str) -> None:
+    body = _signed_with(_SHIFT_HIDDEN["stray-end-tags"])
+    raw = f"<html><head>{head}</head><body>{body}</body></html>".encode()
+
+    for report in (
+        detect_file(raw, KEYS),
+        detect_message(_html_eml(raw, b"text/html"), KEYS),
+    ):
+        assert report.verdict is not Verdict.VERIFIED
+
+
+# ---------------------------------------------------------------------------
+# Framing readers may take differently is refused
+# ---------------------------------------------------------------------------
+
+
+def _framed_eml(body: bytes, *fields: bytes) -> bytes:
+    return (
+        b"From: ea@example-shipping.test\r\nSubject: Laycan\r\nMIME-Version: 1.0\r\n"
+        + b"".join(field + b"\r\n" for field in fields)
+        + b"\r\n"
+        + body
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (b"text/html; charset=utf-8", b"text/html; charset=shift_jis"),
+        (b"text/html; charset=shift_jis", b"text/html; charset=utf-8"),
+        (b"text/html", b"text/html; charset=utf-7"),
+        (b"text/html; charset=utf-8", b"text/html; charset=utf-7"),
+        (b"text/html; charset=us-ascii", b"text/html; charset=iso-2022-jp"),
+        (b"text/html; charset=utf-8", b"text/html; charset=iso-2022-jp"),
+    ],
+)
+def test_two_content_type_fields_are_undecodable(first: bytes, second: bytes) -> None:
+    body = _signed_with(_SHIFT_HIDDEN["stray-end-tags"]).encode()
+    raw = _framed_eml(
+        body,
+        b"Content-Type: " + first,
+        b"Content-Type: " + second,
+        b"Content-Transfer-Encoding: 7bit",
+    )
+
+    with pytest.raises(MessageDecodeError, match="more than one content-type"):
+        detect_message(raw, KEYS)
+
+
+def test_two_content_transfer_encoding_fields_are_undecodable() -> None:
+    # Read as quoted-printable, the body hides "not" in a hidden span.
+    hidden = "We do </x=3E=3Cspan hidden>not</x=3E=3C/span> approve"
+    raw = _framed_eml(
+        _signed_with(hidden).encode(),
+        b"Content-Type: text/html; charset=utf-8",
+        b"Content-Transfer-Encoding: 8bit",
+        b"Content-Transfer-Encoding: quoted-printable",
+    )
+
+    with pytest.raises(MessageDecodeError, match="content-transfer-encoding"):
+        detect_message(raw, KEYS)
+
+
+def _alternatives() -> bytes:
+    return (
+        b"--A\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        + _labelled("<p>We do not approve</p>").encode()
+        + b"\r\n--A--\r\n"
+        b"--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        b"<p>We do approve</p>\r\n--B--\r\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        (
+            b'Content-Type: multipart/alternative; boundary="A"',
+            b'Content-Type: multipart/alternative; boundary="B"',
+        ),
+        (b'Content-Type: multipart/alternative; boundary="A"; boundary="B"',),
+        (b"Content-Type: multipart/alternative; boundary=A; boundary*=''B",),
+    ],
+    ids=["two-fields", "two-parameters", "plain-and-extended"],
+)
+def test_an_ancestor_with_two_boundaries_is_undecodable(
+    fields: tuple[bytes, ...],
+) -> None:
+    raw = _framed_eml(_alternatives(), *fields)
+
+    with pytest.raises(MessageDecodeError):
+        detect_message(raw, KEYS)
+
+
+def test_a_multipart_with_one_boundary_verifies() -> None:
+    body = _alternatives().split(b"--B")[0]
+    raw = _framed_eml(body, b'Content-Type: multipart/alternative; boundary="A"')
+
+    assert detect_message(raw, KEYS).verdict is Verdict.VERIFIED
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        b'text/html; foo=bar"; charset=iso-2022-jp; x="; charset=utf-8',
+        b'text/html; foo="; charset=iso-2022-jp"; charset=utf-8',
+        b'text/html; charset*0="utf"; charset*1="-8"',
+        b"text/html; charset*0=utf-8",
+        b'text/html; charset="utf-8" (iso-2022-jp)',
+        b"text/html; charset=utf-8 ; charset*=us-ascii''iso-2022-jp",
+        b"text/html; charset=utf-8;charset",
+        b"text/html; CHARSET=utf-8; Charset=iso-2022-jp",
+        b"text/html; charset=utf-8 iso-2022-jp",
+        b'text/html; charset="utf-8\\',
+        b"text/html;; charset=utf-8",
+    ],
+    ids=[
+        "stray-quotes",
+        "charset-in-a-quoted-value",
+        "rfc2231-continuation",
+        "rfc2231-single-continuation",
+        "comment-after-quote",
+        "plain-and-extended",
+        "bare-second-charset",
+        "two-cases",
+        "two-labels",
+        "unclosed-quote",
+        "empty-parameter",
+    ],
+)
+def test_a_content_type_readers_may_split_differently_is_undecodable(
+    content_type: bytes,
+) -> None:
+    raw = _framed_eml(
+        _signed_with(_SHIFT_HIDDEN["stray-end-tags"]).encode(),
+        b"Content-Type: " + content_type,
+        b"Content-Transfer-Encoding: 7bit",
+    )
+
+    with pytest.raises(MessageDecodeError):
+        detect_message(raw, KEYS)
+
+
+def test_the_cli_exits_2_on_two_content_type_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    eml = tmp_path / "mail.eml"
+    eml.write_bytes(
+        _framed_eml(
+            _labelled().encode(),
+            b"Content-Type: text/html; charset=us-ascii",
+            b"Content-Type: text/html; charset=iso-2022-jp",
+        )
+    )
+
+    assert cli.main([str(eml), "--offline"]) == cli.EXIT_ERROR
+    assert "more than one content-type" in capsys.readouterr().err
+
+
+def test_a_defect_in_another_header_does_not_stop_verification() -> None:
+    labelled = _labelled(_NON_ASCII)
+    raw = _framed_eml(
+        labelled.encode(),
+        b"Subject: =?utf-8?B?QUJ?= =?bogus",
+        b"Date: not a date",
+        b"Message-ID: <<x",
+        b"Content-Type: text/html; charset=utf-8",
+        b"Content-Transfer-Encoding: 8bit",
+    )
+    message = message_from_bytes(raw, policy=email_policy.default)
+    assert message["date"].defects
+    assert message["message-id"].defects
+
+    assert detect_message(raw, KEYS).verdict is Verdict.VERIFIED
+
+
+def test_the_x_ai_generated_value_keeps_whitespace_outside_token_whitespace() -> None:
+    raw = (
+        "From: a@example.test\r\nX-AI-Generated: \u3000true\x0b\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n\r\n<p>x</p>"
+    ).encode()
+
+    assert detect_message(raw).ai_generated_header == "\u3000true\x0b"
+
+
+# Each rule on the raw field holds without the parser's own defect records.
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ('text/html; foo=bar"; charset=utf-8', "quote"),
+        ('text/html; charset="utf-8" x', "quote"),
+        ('text/html; charset="utf-8', "quote"),
+        ("multipart/mixed; boundary=A; boundary=B", "boundary"),
+        ("multipart/mixed; boundary=A; BOUNDARY*=''B", "boundary"),
+        ("text/html; charset=utf-8; Charset=utf-8", "charset"),
+        ("text/html; charset*0=utf-8", "charset"),
+    ],
+)
+def test_a_raw_content_type_readers_may_split_differently_is_refused(
+    value: str, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=reason):
+        detect_module._check_content_type(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "text/html",
+        'text/html; charset="utf-8"',
+        'multipart/mixed; boundary="a;b\\"c"',
+        "multipart/related;\r\n boundary=A; type=text/html",
+        "text/html; charset*=utf-8''utf-8",
+    ],
+)
+def test_a_raw_content_type_every_reader_splits_alike_is_accepted(value: str) -> None:
+    detect_module._check_content_type(value)

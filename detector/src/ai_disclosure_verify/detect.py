@@ -34,6 +34,7 @@ from ai_disclosure_verify.canonical import (
     ContentRegion,
     DocumentScan,
     UnparseableHtmlError,
+    Violation,
     label_encoding,
     scan_html,
 )
@@ -65,6 +66,7 @@ from ai_disclosure_verify.constants import (
     SPEC,
     TOKEN_TYPE,
 )
+from ai_disclosure_verify.prescan import sniffed_encoding
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -409,34 +411,56 @@ def detect_html(
     container). With a header token it must also share the header's ``mid``;
     a header whose content does not lead the document is ``NOT_LEADING``.
     A document ``scan_html`` cannot read gives an empty, ``unparseable`` report.
+
+    ``document`` is text the caller has already decoded, so it is read as
+    declared UTF-8: a non-ASCII character needs no declaration. Its UTF-8
+    encoding is still searched for shift characters and prescanned for a
+    ``meta`` naming another encoding. Bytes from a file or a message go
+    through ``detect_file`` or ``detect_message``, which also apply the
+    rules for undeclared and invalid bytes.
     """
+    raw = document.encode("utf-8", errors="surrogatepass")
+    violations = _shift_violations(raw)
+    if sniffed_encoding(raw) not in (None, "utf-8"):
+        violations.append("#prescan-charset")
     return _detect_html(
-        document,
+        _Html(document, tuple(violations)),
         keys,
-        # The same characters, still undecoded, for the encoding prescan.
-        raw=document.encode("utf-8", errors="surrogatepass"),
         header_token=header_token,
         ai_generated_header=ai_generated_header,
     )[0]
 
 
+@dataclass(frozen=True)
+class _Html:
+    """An HTML document's text and what reading its bytes found.
+
+    ``violations`` names the byte-level rules it breaks (``#escape-character``,
+    ``#prescan-charset``, ``#undeclared-encoding``, ``#invalid-bytes``).
+    ``encoding`` is the encoding a MIME charset established, against which
+    every ``meta`` declaration is checked; None when none did.
+    """
+
+    text: str
+    violations: tuple[str, ...] = ()
+    encoding: str | None = None
+
+
 def _detect_html(
-    document: str,
+    document: _Html,
     keys: Mapping[str, Ed25519PublicKey] | None,
     *,
-    raw: bytes | None,
     header_token: str | None,
     ai_generated_header: str | None,
 ) -> tuple[DetectionReport, ContentRegion | None]:
-    """``detect_html``'s report, with the original's content container if any.
-
-    ``raw`` is the undecoded document when a ``meta`` in it can decide how a
-    browser decodes it; None when a MIME charset decides.
-    """
+    """``detect_html``'s report, with the original's content container if any."""
     try:
-        scan = scan_html(document, raw)
+        scan = scan_html(document.text, document.encoding)
     except UnparseableHtmlError as exc:
         return DetectionReport((), ai_generated_header, unparseable=str(exc)), None
+    scan.violations.extend(
+        Violation(name=name, containers=()) for name in document.violations
+    )
     findings: list[Finding] = []
     header_mid: str | None = None
     if header_token is not None:
@@ -521,8 +545,10 @@ def detect_message(
 
     Raises:
         MessageDecodeError: The HTML part declares a charset other than
-            UTF-8 or windows-1252, or the message nests parts too deeply to
-            parse.
+            UTF-8 or windows-1252; it or a part holding it has more than one
+            Content-Type, Content-Transfer-Encoding or boundary, or a
+            Content-Type readers may take differently; or the message nests
+            parts too deeply to parse.
 
     """
     return _detect_message(raw, keys)[0]
@@ -535,10 +561,13 @@ def _detect_message(
     try:
         message = message_from_bytes(raw, policy=policy.default)
         body = message.get_body(preferencelist=("html",))
-        document, raw_html = _html_part_text(body) if body is not None else ("", None)
-        others = _other_parts(message, body)
+        parents = _parents(message)
+        if body is not None:
+            _check_framing(body, parents)
+        document = _html_part_text(body) if body is not None else _Html("")
+        others = _other_parts(message, body, parents)
     except (LookupError, ValueError) as exc:
-        # A charset the checker does not read the part in.
+        # A charset, or header fields, the checker does not read the part by.
         msg = f"cannot decode the HTML part: {exc}"
         raise MessageDecodeError(msg) from exc
     except RecursionError as exc:
@@ -549,11 +578,12 @@ def _detect_message(
     report, region = _detect_html(
         document,
         keys,
-        raw=raw_html,
         header_token=str(header_token).strip(TOKEN_WHITESPACE)
         if header_token is not None
         else None,
-        ai_generated_header=str(flag).strip() if flag is not None else None,
+        ai_generated_header=str(flag).strip(TOKEN_WHITESPACE)
+        if flag is not None
+        else None,
     )
     if region is not None and others:
         report = replace(report, unmarked_content=True)
@@ -578,21 +608,20 @@ _WINDOWS_1252 = str.maketrans(
 )
 
 
-def _html_part_text(part: MIMEPart) -> tuple[str, bytes | None]:
-    """The HTML part's text, decoded as a browser decodes its declared charset.
-
-    Without a charset, also the part's bytes: a ``meta`` in them can decide
-    how a browser decodes it.
+def _html_part_text(part: MIMEPart) -> _Html:
+    """The HTML part read from its bytes as a browser reads them; see ``_read_html``.
 
     Raises:
         LookupError: The part declares a charset other than UTF-8 or
             windows-1252, or declares it in a way readers may take
-            differently.
+            differently, or starts with a UTF-16 byte order mark under a
+            charset.
 
     """
+    payload = part.get_payload(decode=True)
+    raw = payload if isinstance(payload, bytes) else b""
     if part.get_param("charset") is None:
-        payload = part.get_payload(decode=True)
-        return part.get_content(), payload if isinstance(payload, bytes) else b""
+        return _read_html(raw, None)
     label = _charset_label(part)
     encoding = label_encoding(label)
     if encoding is None:
@@ -601,17 +630,56 @@ def _html_part_text(part: MIMEPart) -> tuple[str, bytes | None]:
             " maps to UTF-8 or windows-1252"
         )
         raise LookupError(msg)
-    payload = part.get_payload(decode=True)
-    raw = payload if isinstance(payload, bytes) else b""
-    # A browser reads a byte order mark before the declared charset.
-    if raw.startswith(_UTF8_BOM):
-        return raw[len(_UTF8_BOM) :].decode("utf-8", errors="replace"), None
     if raw.startswith(_UTF16_BOMS):
         msg = "the part starts with a UTF-16 byte order mark"
         raise LookupError(msg)
-    if encoding == "utf-8":
-        return raw.decode("utf-8", errors="replace"), None
-    return raw.decode("latin-1").translate(_WINDOWS_1252), None
+    return _read_html(raw, encoding)
+
+
+def _read_html(data: bytes, declared: str | None) -> _Html:
+    """An HTML document's bytes decoded once, as a browser decodes them.
+
+    The encoding is the first of: a byte order mark, ``declared`` (the MIME
+    charset's encoding), the prescan's. Without any, the bytes must be ASCII
+    (``#undeclared-encoding``): a browser falls back to a locale's default.
+    An encoding the prescan finds other than UTF-8 is ``#prescan-charset``.
+    UTF-8 is decoded strictly; a byte sequence it does not allow is
+    ``#invalid-bytes``, and the text is then read with U+FFFD in its place
+    so the rest of the document is still checked. Any ESC, SO or SI byte is
+    ``#escape-character``.
+    """
+    violations = _shift_violations(data)
+    encoding: str | None = None
+    if data.startswith(_UTF8_BOM):
+        data = data[len(_UTF8_BOM) :]
+    elif declared is not None:
+        encoding = declared
+    elif (sniffed := sniffed_encoding(data)) is not None:
+        if sniffed != "utf-8":
+            violations.append("#prescan-charset")
+    elif not data.isascii():
+        violations.append("#undeclared-encoding")
+    if encoding == "windows-1252":
+        # No byte is invalid in windows-1252.
+        text = data.decode("latin-1").translate(_WINDOWS_1252)
+        return _Html(text, tuple(violations), encoding)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        violations.append("#invalid-bytes")
+        text = data.decode("utf-8", errors="replace")
+    return _Html(text, tuple(violations), encoding)
+
+
+# ESC, SO and SI switch a stateful encoding such as ISO-2022-JP: a reader
+# that takes the bytes in one hides or changes text the checker reads. They
+# are searched for in the bytes, so markup the parser drops (an end tag's
+# attributes, a repeated attribute) cannot carry them unseen.
+_SHIFT_BYTES = re.compile(rb"[\x0e\x0f\x1b]")
+
+
+def _shift_violations(data: bytes) -> list[str]:
+    return ["#escape-character"] if _SHIFT_BYTES.search(data) else []
 
 
 def _charset_label(part: MIMEPart) -> str:
@@ -626,14 +694,7 @@ def _charset_label(part: MIMEPart) -> str:
             the parameter in a charset other than ASCII or UTF-8.
 
     """
-    raw = next(
-        (
-            str(value)
-            for name, value in part.raw_items()
-            if name.translate(_ASCII_LOWER) == "content-type"
-        ),
-        "",
-    )
+    raw = _raw_field(part, "content-type")
     if not raw.isascii() or _HEADER_CONTROL.search(raw):
         msg = (
             "the Content-Type header holds a character outside printable"
@@ -659,25 +720,37 @@ def _charset_label(part: MIMEPart) -> str:
     return label
 
 
-def _other_parts(message: MIMEPart, body: MIMEPart | None) -> list[MIMEPart]:
+def _parents(message: MIMEPart) -> dict[int, MIMEPart]:
+    """Each part's parent, by the part's ``id``."""
+    parents: dict[int, MIMEPart] = {}
+    # A stack rather than recursion: parts can nest deeper than Python's stack.
+    pending = [message]
+    while pending:
+        part = pending.pop()
+        if part.is_multipart():
+            for child in part.iter_parts():
+                parents[id(child)] = part
+                pending.append(child)
+    return parents
+
+
+def _other_parts(
+    message: MIMEPart, body: MIMEPart | None, parents: Mapping[int, MIMEPart]
+) -> list[MIMEPart]:
     """The leaf parts a reader may see besides ``body``.
 
     Leaves out attachments and their contents, and a ``text/plain`` part
     that is a direct child of a ``multipart/alternative`` part holding
     ``body``: the plain-text alternative to the HTML.
     """
-    parents: dict[int, MIMEPart] = {}
     leaves: list[MIMEPart] = []
-    # A stack rather than recursion: parts can nest deeper than Python's stack.
     pending = [message]
     while pending:
         part = pending.pop()
         if part is body or part.get_content_disposition() == "attachment":
             continue
         if part.is_multipart():
-            for child in part.iter_parts():
-                parents[id(child)] = part
-                pending.append(child)
+            pending.extend(part.iter_parts())
         else:
             leaves.append(part)
     holding_body: set[int] = set()
@@ -688,6 +761,76 @@ def _other_parts(message: MIMEPart, body: MIMEPart | None) -> list[MIMEPart]:
     return [
         leaf for leaf in leaves if not _is_alternative_text(leaf, parents, holding_body)
     ]
+
+
+# The fields that say where the HTML part is and how its bytes are read.
+_FRAMING_FIELDS = ("content-type", "content-transfer-encoding")
+# A parameter's quoted value, closed, then the parameter's end.
+_QUOTED_VALUE = re.compile(
+    r'=[\t\r\n ]*"(?:[^"\\]|\\.)*"(?=[\t\r\n ]*(?:;|$))', re.DOTALL
+)
+_CHARSET_CONTINUATION = re.compile(r"charset\*[0-9]", re.IGNORECASE | re.ASCII)
+
+
+def _check_framing(body: MIMEPart, parents: Mapping[int, MIMEPart]) -> None:
+    """Refuse framing of the HTML part, or of a part holding it, that readers may take differently.
+
+    Python reads the first of two fields and its own reading of a malformed
+    one; another reader may take the second, or split the parameters
+    elsewhere. Refused: a Content-Type or Content-Transfer-Encoding field
+    given twice or recorded with a defect; in a Content-Type, a quote
+    outside a closed quoted value, ``charset`` written more than once
+    (ASCII case-insensitive), a charset split into RFC 2231 continuations,
+    or more than one ``boundary`` parameter.
+
+    Raises:
+        ValueError: One of the above.
+
+    """
+    node: MIMEPart | None = body
+    while node is not None:
+        for name in _FRAMING_FIELDS:
+            fields = node.get_all(name) or []
+            if len(fields) > 1:
+                msg = f"a part has more than one {name} field"
+                raise ValueError(msg)
+            if fields and getattr(fields[0], "defects", ()):
+                msg = f"a part's {name} field is malformed: {_raw_field(node, name)!r}"
+                raise ValueError(msg)
+        _check_content_type(_raw_field(node, "content-type"))
+        node = parents.get(id(node))
+
+
+def _check_content_type(raw: str) -> None:
+    """Refuse a raw Content-Type value whose parameters readers may split differently."""
+    unquoted = _QUOTED_VALUE.sub("=", raw)
+    if '"' in unquoted:
+        msg = f"the Content-Type field has a quote outside a quoted value: {raw!r}"
+        raise ValueError(msg)
+    if raw.translate(_ASCII_LOWER).count("charset") > 1 or (
+        _CHARSET_CONTINUATION.search(raw)
+    ):
+        msg = f"the Content-Type field writes charset more than once: {raw!r}"
+        raise ValueError(msg)
+    names = [
+        parameter.partition("=")[0].strip("\t\r\n ").translate(_ASCII_LOWER)
+        for parameter in unquoted.split(";")[1:]
+    ]
+    if sum(name.partition("*")[0] == "boundary" for name in names) > 1:
+        msg = f"the Content-Type field has more than one boundary: {raw!r}"
+        raise ValueError(msg)
+
+
+def _raw_field(part: MIMEPart, name: str) -> str:
+    """The first ``name`` field of ``part`` as written, else empty."""
+    return next(
+        (
+            str(value)
+            for key, value in part.raw_items()
+            if key.translate(_ASCII_LOWER) == name
+        ),
+        "",
+    )
 
 
 def _is_alternative_text(
@@ -751,13 +894,9 @@ def _detect_file(
 def _detect_html_file(
     data: bytes, keys: Mapping[str, Ed25519PublicKey] | None
 ) -> DetectionReport:
-    """A bare HTML document, read as UTF-8 and prescanned as a browser would."""
+    """A bare HTML document, read from its bytes as a browser reads them."""
     return _detect_html(
-        data.decode("utf-8-sig", errors="replace"),
-        keys,
-        raw=data,
-        header_token=None,
-        ai_generated_header=None,
+        _read_html(data, None), keys, header_token=None, ai_generated_header=None
     )[0]
 
 
