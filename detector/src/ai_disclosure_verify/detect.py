@@ -50,6 +50,7 @@ from ai_disclosure_verify.jws import (
     ALG_EDDSA,
     ALG_NONE,
     HEADER_MEMBERS,
+    TOKEN_WHITESPACE,
     MalformedTokenError,
     SignatureStatus,
     check_signature,
@@ -121,7 +122,9 @@ class Verdict(StrEnum):
 
 SIGNATURE_MEANING: dict[SignatureStatus, str] = {
     SignatureStatus.VALID: "signed by a key in the supplied key set",
-    SignatureStatus.INVALID: "signature does not verify: the marker was forged or altered",
+    SignatureStatus.INVALID: (
+        "signature does not verify, or the token's header is not one this profile accepts"
+    ),
     SignatureStatus.UNSIGNED: (
         "the marker states AI generation but proves nothing about its origin"
     ),
@@ -522,7 +525,7 @@ def _detect_message(
     try:
         message = message_from_bytes(raw, policy=policy.default)
         body = message.get_body(preferencelist=("html",))
-        document = body.get_content() if body is not None else ""
+        document = _html_part_text(body) if body is not None else ""
         others = _other_parts(message, body)
     except (LookupError, ValueError) as exc:
         # A charset the codec registry cannot decode the part with.
@@ -536,12 +539,58 @@ def _detect_message(
     report, region = _detect_html(
         document,
         keys,
-        header_token=str(header_token).strip() if header_token is not None else None,
+        header_token=str(header_token).strip(TOKEN_WHITESPACE)
+        if header_token is not None
+        else None,
         ai_generated_header=str(flag).strip() if flag is not None else None,
     )
     if region is not None and others:
         report = replace(report, unmarked_content=True)
     return report, body is not None
+
+
+# The WHATWG Encoding Standard's labels for windows-1252, the encoding a
+# browser uses for each, US-ASCII and ISO-8859-1 among them.
+_WINDOWS_1252_LABELS = frozenset(
+    {
+        "ansi_x3.4-1968",
+        "ascii",
+        "cp1252",
+        "cp819",
+        "csisolatin1",
+        "ibm819",
+        "iso-8859-1",
+        "iso-ir-100",
+        "iso8859-1",
+        "iso88591",
+        "iso_8859-1",
+        "iso_8859-1:1987",
+        "l1",
+        "latin1",
+        "us-ascii",
+        "windows-1252",
+        "x-cp1252",
+    }
+)
+# windows-1252 as WHATWG defines it: the five bytes Python's codec leaves
+# undefined read as the C1 controls of the same value.
+_WINDOWS_1252 = str.maketrans(
+    {
+        byte: bytes([byte]).decode("cp1252")
+        for byte in range(0x80, 0xA0)
+        if byte not in (0x81, 0x8D, 0x8F, 0x90, 0x9D)
+    }
+)
+
+
+def _html_part_text(part: MIMEPart) -> str:
+    """The HTML part's text, decoded as a browser decodes its declared charset."""
+    charset = part.get_content_charset()
+    if charset is not None and charset.strip() in _WINDOWS_1252_LABELS:
+        payload = part.get_payload(decode=True)
+        raw = payload if isinstance(payload, bytes) else b""
+        return raw.decode("latin-1").translate(_WINDOWS_1252)
+    return part.get_content()
 
 
 def _other_parts(message: MIMEPart, body: MIMEPart | None) -> list[MIMEPart]:

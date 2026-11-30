@@ -476,3 +476,12 @@ def test_the_issued_jwks_entry_parses_strictly() -> None:
     document = json.dumps({"keys": [public_jwk(_KEY.public_key(), _KID)]})
 
     assert list(keys_from_jwks(parse_json(document))) == [_KID]
+
+
+def test_a_token_is_trimmed_of_ascii_space_tab_cr_and_lf_only() -> None:
+    token = sign_compact({"a": 1}, _HEADER, _KEY)
+
+    assert decode_compact(f" \t{token}\r\n").payload == {"a": 1}
+    for padding in ("\u3000", "\xa0", "\f", "\u2028"):
+        with pytest.raises(MalformedTokenError):
+            decode_compact(token + padding)

@@ -162,12 +162,17 @@ def _compact_json(value: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+# Around a token, space, tab, CR and LF are ignored; any other character is
+# part of it, and makes it malformed.
+TOKEN_WHITESPACE = " \t\r\n"
+
+
 def decode_compact(token: str) -> DecodedToken:
     """Split and JSON-decode a compact JWS without checking the signature.
 
     A token longer than ``MAX_TOKEN_CHARS`` is malformed.
     """
-    token = token.strip()
+    token = token.strip(TOKEN_WHITESPACE)
     if len(token) > MAX_TOKEN_CHARS:
         msg = f"a token is at most {MAX_TOKEN_CHARS} characters"
         raise MalformedTokenError(msg)

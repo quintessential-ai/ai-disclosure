@@ -29,10 +29,10 @@ marked but not verified. That is the expected result for an edited draft, not
 a fault: the marker shows the message started as AI-generated content and that
 someone changed it afterwards.
 
-Each message also carries a visible footer saying the same in words. Once the
-page that publishes this specification has its fixed address, the footer ends
-with the line "How to check this label:" followed by that address as a visible
-link. The footer is inside the content container, so the link is covered by
+Each message also carries a visible footer saying the same in words. When the
+issuer is configured with the address of the page that publishes this
+specification, the footer ends with the line "How to check this label:"
+followed by that address as a visible link. The footer is inside the content container, so the link is covered by
 the digest: a changed link reads as content changed after signing. This
 specification covers only the machine-readable marker.
 
@@ -120,8 +120,7 @@ rewriting the content:
   correctly.
 
 The issuer logs each message whose content carries a style sheet (`style` or
-`link`), as `ai_disclosure_content_style_sheet` with the count, so how often
-this can happen is measured.
+`link`), so how often this happens is measured.
 
 ## Token
 
@@ -132,7 +131,9 @@ header and the payload are UTF-8 JSON objects
 ([RFC 8259](https://www.rfc-editor.org/rfc/rfc8259)) with no member name
 repeated in any object, no `NaN` or `Infinity`, and no array or object
 nested more than 32 deep. A token that is not is malformed, and is never
-verified. A token longer than 8192 characters is malformed.
+verified. A token longer than 8192 characters is malformed. Space, tab, CR
+and LF before or after a token are ignored; any other character there is
+part of the token, which is then malformed.
 
 ### Protected header
 
@@ -219,11 +220,10 @@ other element in `head`.
 | `img` | `src`, `alt` (no size: a zero size hides a signed image) |
 | `table` | `border`, `cellpadding`, `cellspacing`, `width` |
 | `td`, `th` | `colspan`, `rowspan`, `align`, `valign`, `width` |
-| `meta` | `charset`, `content`, and `http-equiv` only with the value `content-type` (ASCII case-insensitive, trimmed) |
+| `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with such a label in it; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. |
 
 `originalsrc` and `shash` on `a` are ignored: never a violation, and not part
-of the digest. They are taken from the attributes Outlook's Safe Links adds
-to links; that is not confirmed on a received sample.
+of the digest.
 
 **URL schemes.** After the preprocessing in [URL items](#url-items) (trim
 C0 controls and spaces; remove tab, LF and CR), a URL's scheme is the text
@@ -494,8 +494,8 @@ target, image source, link title or image description changes it.
    header is not as specified above (`typ` other than `ai-disclosure+jwt`,
    `crit` present, `alg` other than `EdDSA` or `none`), or whose payload is
    not a version-1 payload: `spec` other than `complexio-ai-disclosure/1`,
-   `ai_generated` not `true`, a missing or wrongly typed claim, or a `mid`
-   that is not 32 lowercase hex characters. A rejected token is never
+   `ai_generated` not `true`, a missing or wrongly typed claim, or an empty
+   string, or a `mid` that is not 32 lowercase hex characters. A rejected token is never
    verified, whatever its signature. A malformed token (see [Token](#token))
    is rejected too, and names no container.
 4. Check the signature: find the key whose `kid` matches in Complexio's
@@ -510,8 +510,9 @@ target, image source, link title or image description changes it.
    survive transport).
 6. Decide which marker is the message's own, on the parsed tree. A content
    container *leads* the message when, walking the whole document (head
-   included) as in [Walk](#walk), no URL item and no text item with a
-   character outside the whitespace set comes before it, and it is neither
+   included) as in [Walk](#walk), no URL item, no text item and no
+   attribute-text item with a character outside the whitespace set comes
+   before it, and it is neither
    inside a `blockquote` nor inside another content container.
    - The original is the first body marker whose container leads the
      message. With a header token, it must also have the header's `mid`.
@@ -543,7 +544,9 @@ target, image source, link title or image description changes it.
 
    In an email, the HTML body is the part a MIME reader takes as the body
    when it prefers HTML (the reference implementation uses Python's
-   `EmailMessage.get_body`). Every other leaf part a reader may see is also
+   `EmailMessage.get_body`). A part whose charset label the WHATWG Encoding
+   Standard maps to windows-1252 (`us-ascii` and `iso-8859-1` among them) is
+   decoded as windows-1252, as a browser decodes it. Every other leaf part a reader may see is also
    content outside the original container: any part that is not marked
    `Content-Disposition: attachment` and is not inside such a part, for
    example a second HTML part, an inline image, an inline forwarded message,
@@ -768,8 +771,7 @@ mismatch.
 
 - Microsoft Graph accepts custom headers only on message creation and only
   with names starting `x-`. Messages created as replies (`createReply`, then
-  updated) cannot carry them, so replies carry the body block only. More than
-  five custom headers on one message are reported to be refused.
+  updated) cannot carry them, so replies carry the body block only.
 - A header line is limited to 998 characters
   ([RFC 5322](https://www.rfc-editor.org/rfc/rfc5322) §2.1.1), and the token
   cannot be folded. A token that would not fit (an exceptionally long
@@ -803,10 +805,9 @@ mismatch.
 - Exchange and Outlook may rewrite a message's HTML in transit or on reply.
   A reply composed by Exchange (`createReply`) carries the quoted
   conversation in Outlook's own markup, outside the signed container;
-  such a reply reads at best `verified_with_unmarked_content`. Whether Exchange
-  keeps the hidden block's `style="display:none"` byte for byte has not been
-  confirmed on a received sample; a rewritten block reads as a violation
-  outside the container.
+  such a reply reads at best `verified_with_unmarked_content`. If Exchange
+  rewrites the hidden block's `style="display:none"`, the block reads as a
+  violation outside the container.
 
 ## Text watermarking
 
@@ -837,7 +838,8 @@ by its digest.
 
 `ai_disclosure_vectors.json`, published with this specification, is generated
 by the reference implementation. `jwks` is the public key set of a test key
-that signs nothing else.
+that signs nothing else, and a second entry whose `kid` is empty, which a
+verifier skips.
 
 | Section | Each vector holds | A verifier reproduces |
 | --- | --- | --- |
