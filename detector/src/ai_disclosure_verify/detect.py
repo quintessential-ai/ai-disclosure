@@ -19,6 +19,7 @@ and markup outside the allowlist are read from html5lib's HTML5 parse tree
 from __future__ import annotations
 
 import binascii
+import quopri
 import re
 import zipfile
 from base64 import b64decode
@@ -621,10 +622,11 @@ def _html_part_text(part: MIMEPart) -> _Html:
             windows-1252, or declares it in a way readers may take
             differently, or starts with a UTF-16 byte order mark under a
             charset.
+        ValueError: A transfer encoding or encoded body ``_decoded_body``
+            refuses.
 
     """
-    payload = part.get_payload(decode=True)
-    raw = payload if isinstance(payload, bytes) else b""
+    raw = _decoded_body(part)
     if part.get_param("charset") is None:
         return _read_html(raw, None)
     label = _charset_label(part)
@@ -786,7 +788,8 @@ def _check_framing(body: MIMEPart, parents: Mapping[int, MIMEPart]) -> None:
     given twice or recorded with a defect; in a Content-Type, a quote
     outside a closed quoted value, ``charset`` written more than once
     (ASCII case-insensitive), a charset split into RFC 2231 continuations,
-    or more than one ``boundary`` parameter.
+    or more than one ``boundary`` parameter; a transfer encoding or an
+    encoded body ``_decoded_body`` refuses.
 
     Raises:
         ValueError: One of the above.
@@ -803,7 +806,7 @@ def _check_framing(body: MIMEPart, parents: Mapping[int, MIMEPart]) -> None:
                 msg = f"a part's {name} field is malformed: {_raw_field(node, name)!r}"
                 raise ValueError(msg)
         _check_content_type(_raw_field(node, "content-type"))
-        _check_transfer_encoding(node)
+        _decoded_body(node)
         node = parents.get(id(node))
 
 
@@ -834,27 +837,55 @@ _QP_MALFORMED = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r\n|\n)|\r(?!\n)")
 _BASE64_WHITESPACE = re.compile(rb"[\t\n\r ]")
 
 
-def _check_transfer_encoding(part: MIMEPart) -> None:
-    """Refuse a quoted-printable or base64 body that readers may decode differently.
+# RFC 2045's transfer encodings; none named is 7bit.
+_TRANSFER_ENCODINGS = frozenset(
+    {"", "7bit", "8bit", "binary", "quoted-printable", "base64"}
+)
+_FOLD = re.compile(r"\r?\n(?=[\t ])")
 
-    Checked on the bytes as received, before Python's lenient decoders skip
-    or reinterpret what is not well formed. Python decodes a body only for
-    these two encodings, named exactly so; a multipart body is not decoded.
+
+def _transfer_encoding(part: MIMEPart) -> str:
+    """The part's transfer encoding: the field as written, unfolded, trimmed, ASCII lowercase.
+
+    The one name the checker both checks and decodes the body by.
 
     Raises:
-        ValueError: A quoted-printable "=" not followed by two hex digits,
-            CRLF or LF, or a CR not followed by LF; a base64 character
-            outside the alphabet once CR, LF, space and tab are removed, an
-            "=" before the end, or padding that does not close the last
-            group of four.
+        ValueError: Any other name, or the name with a comment, quotes or
+            parameters, which Python and other readers may take differently.
 
     """
+    raw = _FOLD.sub("", _raw_field(part, "content-transfer-encoding"))
+    name = raw.strip("\t\r\n ").translate(_ASCII_LOWER)
+    if name not in _TRANSFER_ENCODINGS:
+        msg = (
+            f"the Content-Transfer-Encoding {raw!r} is not 7bit, 8bit, binary,"
+            " quoted-printable or base64"
+        )
+        raise ValueError(msg)
+    return name
+
+
+def _decoded_body(part: MIMEPart) -> bytes:
+    """The part's body decoded by its transfer encoding, refused where readers may decode it differently.
+
+    Checked on the bytes as received, before decoding, since Python's
+    lenient decoders skip or reinterpret what is not well formed. Decoded
+    here rather than by ``get_payload(decode=True)``, so the check and the
+    decoding read the same name. A multipart body is not decoded: empty.
+
+    Raises:
+        ValueError: A transfer encoding ``_transfer_encoding`` refuses; a
+            quoted-printable "=" not followed by two hex digits, CRLF or LF,
+            or a CR not followed by LF; a base64 character outside the
+            alphabet once CR, LF, space and tab are removed, an "=" before
+            the end, or padding that does not close the last group of four.
+
+    """
+    encoding = _transfer_encoding(part)
     # The body as received; get_payload() without decode can re-decode it.
     payload = getattr(part, "_payload", None)
     if not isinstance(payload, str):
-        return
-    # As Message.get_payload(decode=True) reads the encoding and the bytes.
-    encoding = str(part.get("content-transfer-encoding", "")).lower()
+        return b""
     try:
         data = payload.encode("ascii", "surrogateescape")
     except UnicodeEncodeError:
@@ -866,12 +897,14 @@ def _check_transfer_encoding(part: MIMEPart) -> None:
                 f" {found.start()}: {data[found.start() : found.start() + 3]!r}"
             )
             raise ValueError(msg)
-    elif encoding == "base64":
+        return quopri.decodestring(data)
+    if encoding == "base64":
         try:
-            b64decode(_BASE64_WHITESPACE.sub(b"", data), validate=True)
+            return b64decode(_BASE64_WHITESPACE.sub(b"", data), validate=True)
         except binascii.Error as exc:
             msg = f"the base64 body is malformed: {exc}"
             raise ValueError(msg) from exc
+    return data
 
 
 # RFC 2183's Content-Disposition, with RFC 822's folding whitespace between
