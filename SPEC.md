@@ -868,7 +868,7 @@ plain-language meaning (for a mismatch: content changed after signing).
 is printed with `\`, `"` and every unprintable character (controls, line
 separators, bidirectional overrides) written as a Python escape, so none can
 start a line of its own or reach the terminal as a control sequence. The
-claims, the key id and the `X-AI-Generated` header are also printed in
+`on_behalf_of` claim, the key id and the `X-AI-Generated` header are also printed in
 quotes; markup names, the reason a token was rejected and the reason the
 input is unparseable are not. The JSON report is ASCII, every other
 character escaped.

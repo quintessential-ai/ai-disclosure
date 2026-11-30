@@ -9,7 +9,7 @@ description = "Verify the AI-disclosure marker in an email: detect, check the si
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.12"
+requires-python = ">=3.12.13"
 dependencies = [
     "cryptography>=43",
     "defusedxml>=0.7.1",
