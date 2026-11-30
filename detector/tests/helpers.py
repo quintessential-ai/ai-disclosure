@@ -51,7 +51,16 @@ def golden_jwks() -> dict[str, Any]:
                 "kid": GOLDEN_KID,
                 "use": "sig",
                 "alg": "EdDSA",
-            }
+            },
+            # An empty kid names no key, so a verifier skips this entry.
+            {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ",
+                "kid": "",
+                "use": "sig",
+                "alg": "EdDSA",
+            },
         ]
     }
 

@@ -558,7 +558,7 @@ def test_the_publishing_rules_catch_a_named_kid() -> None:
     thumbprint = jwk_thumbprint(keys_from_jwks(golden_jwks())["golden-vectors"])
 
     assert published_key_problems({"keys": [{**entry, "kid": thumbprint}]}) == []
-    assert published_key_problems(golden_jwks()) == [
+    assert published_key_problems({"keys": [entry]}) == [
         "key 0's kid is not its RFC 7638 thumbprint"
     ]
     without_use = {k: v for k, v in entry.items() if k != "use"}

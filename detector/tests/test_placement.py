@@ -169,3 +169,19 @@ def test_a_quoted_legacy_marker_beside_a_verifying_original_is_unmarked(
     assert own.verified
     assert quoted.legacy
     assert quoted.placement is Placement.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "lead",
+    ['<img alt="Approved by the board">', '<a title="Approved by the board"></a>'],
+)
+def test_attribute_text_before_the_container_makes_the_marker_quoted(
+    signed: tuple[str, str], lead: str
+) -> None:
+    body, _ = signed
+
+    report = detect_html(lead + body, KEYS)
+
+    (finding,) = report.findings
+    assert finding.placement is Placement.QUOTED
+    assert report.verdict is Verdict.QUOTED_ONLY
