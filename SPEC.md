@@ -145,7 +145,8 @@ verified. A token longer than 8192 characters is malformed.
 A token whose header has any other member is invalid, whatever its
 signature: `crit` and `b64` among them, and `jku`, `jwk`, `x5u` or `x5c`,
 which could name a key outside the published set. So is a token whose `kid`
-is not a string.
+is not a string or is empty. A signed token must carry a `kid`: one without it
+names no key, so its signature reads as unknown key.
 
 ### Payload
 
@@ -736,9 +737,9 @@ check a token's `iat` against the time the key was in use.
 A verifier skips an entry it cannot use, as RFC 7517 section 5 asks, rather
 than rejecting the set: a `kty` other than `OKP` or `crv` other than
 `Ed25519`, a `use` other than `sig`, an `alg` other than `EdDSA`, `key_ops`
-without `verify`, a `kid` that is not a string, or an `x` that is not the
-canonical base64url of 32 bytes. An entry without a `kid` is named by its
-thumbprint. A `kid` is a name, so it is not compared with the thumbprint
+without `verify`, a `kid` that is not a string or is empty, or an `x` that
+is not the canonical base64url of 32 bytes. Only an entry without a `kid` is
+named by its thumbprint. A `kid` is a name, so it is not compared with the thumbprint
 (RFC 7517 section 4.5 leaves it opaque): the set itself is what is trusted.
 A `kid` that two usable entries share names no key, since either could be
 meant.

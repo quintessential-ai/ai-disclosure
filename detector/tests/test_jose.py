@@ -295,6 +295,21 @@ def test_a_header_member_outside_the_profile_invalidates_an_unsigned_token() -> 
     assert check_signature(token, _KEYS) is SignatureStatus.INVALID
 
 
+def test_an_empty_header_kid_is_invalid() -> None:
+    keys = {**_KEYS, "": _KEY.public_key()}
+    token = decode_compact(sign_compact({"a": 1}, {**_HEADER, "kid": ""}, _KEY))
+
+    assert check_signature(token, keys) is SignatureStatus.INVALID
+
+
+def test_a_signed_token_without_a_kid_is_an_unknown_key() -> None:
+    keys = {**_KEYS, "": _KEY.public_key()}
+    header = {"typ": "ai-disclosure+jwt"}
+    token = decode_compact(sign_compact({"a": 1}, header, _KEY))
+
+    assert check_signature(token, keys) is SignatureStatus.UNKNOWN_KEY
+
+
 @pytest.mark.parametrize("kid", [7, None, [_KID], {"k": _KID}])
 def test_a_kid_that_is_not_a_string_is_invalid(kid: object) -> None:
     keys = {**_KEYS, str(kid): _KEY.public_key()}
@@ -323,6 +338,22 @@ def test_an_entry_without_kid_takes_its_thumbprint() -> None:
     assert list(keys_from_jwks({"keys": [_jwk(kid=None)]})) == [_KID]
 
 
+def test_an_empty_kid_names_no_key_and_is_not_replaced_by_the_thumbprint() -> None:
+    assert keys_from_jwks({"keys": [_jwk(kid="")]}) == {}
+
+
+def test_two_entries_with_an_empty_kid_leave_nothing_usable() -> None:
+    other = Ed25519PrivateKey.generate()
+
+    keys = keys_from_jwks({"keys": [_jwk(kid=""), _jwk(other, kid="")]})
+
+    assert keys == {}
+    for signer in (_KEY, other):
+        header = {**_HEADER, "kid": jwk_thumbprint(signer.public_key())}
+        token = decode_compact(sign_compact({"a": 1}, header, signer))
+        assert check_signature(token, keys) is SignatureStatus.UNKNOWN_KEY
+
+
 def test_a_kid_is_a_name_and_need_not_be_the_thumbprint() -> None:
     """RFC 7517 leaves ``kid`` opaque; the key set, not the name, is trusted."""
     assert keys_from_jwks({"keys": [_jwk(kid="example-2026-11")]}) != {}
@@ -339,6 +370,7 @@ def test_a_kid_is_a_name_and_need_not_be_the_thumbprint() -> None:
         {"key_ops": "verify"},
         {"key_ops": []},
         {"kid": 7},
+        {"kid": ""},
         {"x": "c2hvcnQ"},
         {"x": 7},
         {"x": None},
@@ -353,6 +385,7 @@ def test_a_kid_is_a_name_and_need_not_be_the_thumbprint() -> None:
         "key_ops_not_a_list",
         "key_ops_empty",
         "kid_not_a_string",
+        "kid_empty",
         "x_short",
         "x_not_a_string",
         "x_missing",
