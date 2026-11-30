@@ -1,1 +1,56 @@
-Complexio Ltd.
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI disclosure · Complexio</title>
+<meta name="description" content="Some email and documents from Complexio's products are written by an AI system. They say so and carry a signed label. Here is what the label means and how to check it.">
+<link rel="icon" href="/complexio-square-logo.png" type="image/png">
+<link rel="stylesheet" href="/fonts/manrope/manrope.css">
+<link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap">
+    <img src="/complexio-square-logo.png" alt="Complexio" width="40" height="40">
+  </div>
+</header>
+<main class="wrap">
+  <h1>AI-disclosure labels</h1>
+  <p class="lead">Some email and documents from Complexio's products are written by an AI system. They say so in a visible note, and they also carry a signed, machine-readable label. This site publishes how to check that label.</p>
+
+  <section aria-labelledby="meaning">
+    <h2 id="meaning">What the label means</h2>
+    <p>The label says that an AI system wrote the message, and on whose behalf it was sent. It does not say that the content is correct: treat the message as you would any other, and check anything important before acting on it.</p>
+    <p>A person may have reviewed or amended the text before it was sent. The label is the same either way.</p>
+    <p>You need no tool to read the disclosure: the note in the message is the disclosure. The check below is for anyone who wants to confirm that the label is genuine and that the labelled text has not been changed.</p>
+  </section>
+
+  <section aria-labelledby="check">
+    <h2 id="check">How to check</h2>
+    <p>Save the message as an <code>.eml</code> file (most mail clients offer "Save as" or "Download message"), or keep the Office file or PDF. Then, with Python 3.12.13 or later:</p>
+<pre><code>git clone https://github.com/quintessential-ai/ai-disclosure
+pip install ./ai-disclosure/detector
+ai-disclosure-verify message.eml</code></pre>
+    <p>The command prints a result and what it means. <a href="https://github.com/quintessential-ai/ai-disclosure/blob/main/README.md#what-each-result-means">See the table of results</a>.</p>
+  </section>
+
+  <section aria-labelledby="spec">
+    <h2 id="spec">Specification and keys</h2>
+    <ul>
+      <li><a href="https://github.com/quintessential-ai/ai-disclosure/blob/main/SPEC.md">The specification (SPEC.md)</a></li>
+      <li><a href="https://github.com/quintessential-ai/ai-disclosure/blob/main/README.md">How to check a message (README.md)</a></li>
+      <li><a href="/.well-known/ai-disclosure-jwks.json">The public key set</a></li>
+      <li><a href="https://github.com/quintessential-ai/ai-disclosure/blob/main/KEYS.md">How the key set is managed (KEYS.md)</a></li>
+    </ul>
+    <p>Anyone can build their own checker from the specification and the public key set.</p>
+  </section>
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <span>Complexio Ltd.</span>
+    <a href="https://github.com/quintessential-ai/ai-disclosure">GitHub repository</a>
+  </div>
+</footer>
+</body>
+</html>
