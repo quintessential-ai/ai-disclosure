@@ -128,3 +128,39 @@ def test_the_prescan_reads_the_first_1024_bytes_only(
     data = b" " * start + _BIG5
 
     assert sniffed_encoding(data) == expected
+
+
+# A tag the bytes end inside: the prescan runs out of bytes and gives up.
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<meta charset=big5",
+        b"<meta charset=big5 ",
+        b'<meta charset="big5"',
+        b"<meta charset=big5 /",
+        b'<meta http-equiv=content-type content="text/html; charset=big5"',
+    ],
+)
+def test_a_meta_cut_off_at_the_end_of_the_input_declares_nothing(data: bytes) -> None:
+    assert sniffed_encoding(data) is None
+    assert sniffed_encoding(data + b">") == "big5"
+
+
+@pytest.mark.parametrize(
+    "data", [b'<meta charset="big5', b"<p title=x<meta charset=big5>", b"<p title=x"]
+)
+def test_a_tag_cut_off_before_a_meta_closes_declares_nothing(data: bytes) -> None:
+    assert sniffed_encoding(data) is None
+
+
+def test_a_meta_cut_off_by_the_1024_byte_window_declares_nothing() -> None:
+    data = b" " * (1024 - len(b"<meta charset=big5")) + b"<meta charset=big5>"
+
+    assert sniffed_encoding(data) is None
+    assert sniffed_encoding(data[1:]) == "big5"
+
+
+def test_an_xml_declaration_still_decides_when_a_meta_is_cut_off() -> None:
+    data = b'<?xml version="1.0" encoding="euc-kr"?><meta charset=big5'
+
+    assert sniffed_encoding(data) == "euc-kr"

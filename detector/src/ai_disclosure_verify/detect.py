@@ -18,8 +18,10 @@ and markup outside the allowlist are read from html5lib's HTML5 parse tree
 
 from __future__ import annotations
 
+import binascii
 import re
 import zipfile
+from base64 import b64decode
 from dataclasses import dataclass, field, replace
 from email import message_from_bytes, policy
 from email.message import Message
@@ -546,9 +548,11 @@ def detect_message(
     Raises:
         MessageDecodeError: The HTML part declares a charset other than
             UTF-8 or windows-1252; it or a part holding it has more than one
-            Content-Type, Content-Transfer-Encoding or boundary, or a
-            Content-Type readers may take differently; or the message nests
-            parts too deeply to parse.
+            Content-Type, Content-Transfer-Encoding or boundary, a
+            Content-Type readers may take differently, or a quoted-printable
+            or base64 body that is not well formed; a part has more than one
+            Content-Disposition, or one RFC 2183 does not allow; or the
+            message nests parts too deeply to parse.
 
     """
     return _detect_message(raw, keys)[0]
@@ -573,6 +577,7 @@ def _detect_message(
     except RecursionError as exc:
         msg = "cannot read the message: its parts are nested too deeply"
         raise MessageDecodeError(msg) from exc
+    _check_dispositions(message)
     header_token = message.get(DISCLOSURE_HEADER)
     flag = message.get(AI_GENERATED_HEADER)
     report, region = _detect_html(
@@ -798,6 +803,7 @@ def _check_framing(body: MIMEPart, parents: Mapping[int, MIMEPart]) -> None:
                 msg = f"a part's {name} field is malformed: {_raw_field(node, name)!r}"
                 raise ValueError(msg)
         _check_content_type(_raw_field(node, "content-type"))
+        _check_transfer_encoding(node)
         node = parents.get(id(node))
 
 
@@ -819,6 +825,100 @@ def _check_content_type(raw: str) -> None:
     if sum(name.partition("*")[0] == "boundary" for name in names) > 1:
         msg = f"the Content-Type field has more than one boundary: {raw!r}"
         raise ValueError(msg)
+
+
+# A quoted-printable "=" that is not an escape or a soft line break, or a CR
+# that does not end a line. Python reads "=" and a bare CR as a soft line
+# break and drops what follows up to the next LF; another reader keeps it.
+_QP_MALFORMED = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r\n|\n)|\r(?!\n)")
+_BASE64_WHITESPACE = re.compile(rb"[\t\n\r ]")
+
+
+def _check_transfer_encoding(part: MIMEPart) -> None:
+    """Refuse a quoted-printable or base64 body that readers may decode differently.
+
+    Checked on the bytes as received, before Python's lenient decoders skip
+    or reinterpret what is not well formed. Python decodes a body only for
+    these two encodings, named exactly so; a multipart body is not decoded.
+
+    Raises:
+        ValueError: A quoted-printable "=" not followed by two hex digits,
+            CRLF or LF, or a CR not followed by LF; a base64 character
+            outside the alphabet once CR, LF, space and tab are removed, an
+            "=" before the end, or padding that does not close the last
+            group of four.
+
+    """
+    # The body as received; get_payload() without decode can re-decode it.
+    payload = getattr(part, "_payload", None)
+    if not isinstance(payload, str):
+        return
+    # As Message.get_payload(decode=True) reads the encoding and the bytes.
+    encoding = str(part.get("content-transfer-encoding", "")).lower()
+    try:
+        data = payload.encode("ascii", "surrogateescape")
+    except UnicodeEncodeError:
+        data = payload.encode("raw-unicode-escape")
+    if encoding == "quoted-printable":
+        if (found := _QP_MALFORMED.search(data)) is not None:
+            msg = (
+                "the quoted-printable body is malformed at byte"
+                f" {found.start()}: {data[found.start() : found.start() + 3]!r}"
+            )
+            raise ValueError(msg)
+    elif encoding == "base64":
+        try:
+            b64decode(_BASE64_WHITESPACE.sub(b"", data), validate=True)
+        except binascii.Error as exc:
+            msg = f"the base64 body is malformed: {exc}"
+            raise ValueError(msg) from exc
+
+
+# RFC 2183's Content-Disposition, with RFC 822's folding whitespace between
+# its words: a disposition type, then "; name=value" parameters, each value a
+# token or a quoted string. A trailing ";" is accepted, as in a Content-Type.
+_TOKEN = r"[!#$%&'*+\-.0-9A-Z^_`a-z{|}~]+"
+_FWS = r"(?:[\t ]|\r?\n[\t ])*"
+_QUOTED_STRING = r'"(?:[^"\\\r\n]|\\[^\r\n]|\r?\n[\t ])*"'
+_DISPOSITION = re.compile(
+    rf"{_FWS}{_TOKEN}{_FWS}"
+    rf"(?:;{_FWS}{_TOKEN}{_FWS}={_FWS}(?:{_TOKEN}|{_QUOTED_STRING}){_FWS})*"
+    rf"(?:;{_FWS})?"
+)
+
+
+def _check_dispositions(message: MIMEPart) -> None:
+    """Refuse a part whose Content-Disposition readers may take differently.
+
+    The field decides whether a reader shows a part or offers it as an
+    attachment. Python reads the first of two fields, and its own reading of
+    a malformed one; another reader may take the second, or none.
+
+    Raises:
+        MessageDecodeError: A part has more than one Content-Disposition
+            field, or one that does not follow RFC 2183's syntax.
+
+    """
+    pending: list[Message] = [message]
+    while pending:
+        part = pending.pop()
+        fields = [
+            str(value)
+            for key, value in part.raw_items()
+            if key.translate(_ASCII_LOWER) == "content-disposition"
+        ]
+        if len(fields) > 1:
+            msg = "cannot read the message: a part has more than one content-disposition field"
+            raise MessageDecodeError(msg)
+        if fields and _DISPOSITION.fullmatch(fields[0]) is None:
+            msg = (
+                "cannot read the message: a part's content-disposition field is"
+                f" malformed: {fields[0]!r}"
+            )
+            raise MessageDecodeError(msg)
+        children = part.get_payload()
+        if part.is_multipart() and isinstance(children, list):
+            pending.extend(child for child in children if isinstance(child, Message))
 
 
 def _raw_field(part: MIMEPart, name: str) -> str:
