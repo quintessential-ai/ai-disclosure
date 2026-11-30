@@ -610,20 +610,24 @@ target, image source, link title or image description changes it.
    case-insensitive), splits the charset into RFC 2231 continuations
    (`charset*0`), or names more than one `boundary` parameter. The same
    holds when any part has more than one `Content-Disposition` field, or one
-   that does not follow RFC 2183's syntax: a disposition type, then
-   `; name=value` parameters, each value a token or a quoted string (a
-   trailing `;` is accepted). That field decides whether a reader shows the
-   part or offers it as an attachment. A malformed header field of another
-   kind, such as `Subject` or `Date`, does not stop the check.
+   whose disposition type, the text before the first `;` with folding
+   removed and surrounding whitespace trimmed, is not a bare RFC 2045 token.
+   The type decides whether a reader shows the part or offers it as an
+   attachment; its parameters, such as a file name, are not checked. A
+   malformed header field of another kind, such as `Subject` or `Date`, does
+   not stop the check.
 
-   The HTML part's transfer encoding is undone strictly, and so is that of
-   any part holding it. Its `Content-Transfer-Encoding`, read as written with
-   folding removed, surrounding whitespace trimmed and ASCII letters
-   lowercased, must be `7bit`, `8bit`, `binary`, `quoted-printable` or
-   `base64`, or absent; any other, including one with a comment, is
-   undecodable, exit status 2. A quoted-printable body is undecodable, exit status
-   2, when an `=` is followed by anything other than two hex digits, CRLF or
-   LF, or when it holds a CR not followed by LF. A base64 body is
+   The HTML part's transfer encoding is undone strictly. Its
+   `Content-Transfer-Encoding`, read as written with folding removed,
+   surrounding whitespace trimmed and ASCII letters lowercased, must be
+   `7bit`, `8bit`, `binary`, `quoted-printable` or `base64`, or absent; any
+   other, including one with a comment, is undecodable, exit status 2. A
+   multipart's own body is never decoded, so a part holding the HTML part,
+   read the same way, must be `7bit`, `8bit` or `binary`, or absent (RFC
+   2045 §6.4); any other is undecodable. A quoted-printable body is
+   undecodable when an `=` is followed by anything other than two hex
+   digits, CRLF or LF, or when it holds a CR not followed by LF; an `=` that
+   ends the body is a soft line break. A base64 body is
    undecodable when, once CR, LF, space and tab are removed, it holds a
    character outside the base64 alphabet, an `=` before its end, or padding
    that does not complete its last group of four characters.
