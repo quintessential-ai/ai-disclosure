@@ -55,6 +55,22 @@
       "kid": "-GPbXiKvdd7pFqvy2kAzdym4HbK4L1mYmzOfYULeR-8",
       "use": "sig",
       "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "MPdaoWFBpdgQ6I3GnHcEHCHkoMSPZ9QWmJAwn5wiyMA",
+      "kid": "9mhfQl9QeIuYFKF1AGB2gfc6UEtcHN-AiyJN5cDXf_E",
+      "use": "sig",
+      "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "w4RFHkthnJJP7E0Tz9FqZ9QhblJlDaM3Yb4s0_u_fUk",
+      "kid": "VrGXiQN-Sj5Rld03e65cNSIhlaWxWmWaUtaZUJiNRT8",
+      "use": "sig",
+      "alg": "EdDSA"
     }
   ]
 }
