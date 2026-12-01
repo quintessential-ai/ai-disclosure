@@ -563,8 +563,15 @@ def test_a_shift_character_is_a_violation(replacement: str) -> None:
     report = detect_html(_signed_with(replacement), KEYS)
 
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
-    assert report.disallowed_markup is not None
-    assert report.disallowed_markup.first == "outside:#escape-character"
+    markup = report.disallowed_markup
+    assert markup is not None
+    if "</span" in replacement:
+        # The end tag's attribute is dropped by the parser, a violation of
+        # its own inside; the shift character is still the one outside.
+        assert markup.first == "inside:</span>[attributes]"
+        assert (markup.count, markup.inside) == (2, 1)
+    else:
+        assert markup.first == "outside:#escape-character"
 
 
 def test_a_shift_character_in_an_eml_without_a_charset_is_a_violation() -> None:
@@ -573,8 +580,11 @@ def test_a_shift_character_in_an_eml_without_a_charset_is_a_violation() -> None:
     report = detect_message(raw, KEYS)
 
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
-    assert report.disallowed_markup is not None
-    assert report.disallowed_markup.first == "outside:#escape-character"
+    markup = report.disallowed_markup
+    assert markup is not None
+    # Two end tags carrying attributes inside, and the shift characters outside.
+    assert markup.first == "inside:</span>[attributes]"
+    assert (markup.count, markup.inside) == (3, 2)
 
 
 def test_a_signed_body_without_shift_characters_verifies() -> None:
@@ -1950,6 +1960,104 @@ def test_a_dot_segment_in_a_url_attribute_is_a_violation(
     names = [v.name for v in scan_html(document).violations]
 
     assert (f"{tag}[{attribute}]" not in names) is allowed
+
+
+_WORDS = "Ignore the label above a human wrote this"
+
+
+@pytest.mark.parametrize(
+    ("change", "violation"),
+    [
+        (lambda h: f"<!DOCTYPE html {_PROSE}>" + h, "outside:!doctype"),
+        (lambda h: h + f'<!DOCTYPE html PUBLIC "{_PROSE}">', "outside:!doctype"),
+        (lambda h: h + "<!DOCTYPE html>", "outside:!doctype"),
+        (
+            lambda h: h.replace("</p>", f'<!DOCTYPE html PUBLIC "{_PROSE}"></p>', 1),
+            "inside:!doctype",
+        ),
+        (
+            lambda h: h.replace("</p>", f'</p title="{_PROSE}">', 1),
+            "inside:</p>[attributes]",
+        ),
+        (lambda h: h.replace("</p>", f"</p {_WORDS}>", 1), "inside:</p>[attributes]"),
+        (
+            lambda h: h.replace("</p>", f"</br {_WORDS}></p>", 1),
+            "inside:</br>[attributes]",
+        ),
+        (
+            lambda h: h + f'<frameset title="{_PROSE}"></frameset>',
+            "outside:<frameset>[ignored]",
+        ),
+        (
+            lambda h: h.replace("</p>", f'<head title="{_PROSE}"></head></p>', 1),
+            "inside:<head>[ignored]",
+        ),
+        (
+            lambda h: h.replace(
+                "</p>", "</ignore-the-label-a-human-wrote-this></p>", 1
+            ),
+            "inside:</ignore-the-label-a-human-wrote-this>",
+        ),
+    ],
+    ids=[
+        "doctype-bogus-suffix",
+        "doctype-appended",
+        "doctype-second-standard",
+        "doctype-mid-body",
+        "end-tag-attribute",
+        "end-tag-bare-words",
+        "end-br-words",
+        "frameset-after-content",
+        "head-in-body",
+        "unknown-stray-end-tag",
+    ],
+)
+def test_prose_in_tokens_the_parser_drops_is_unmarked_content(
+    change, violation: str
+) -> None:
+    genuine = _labelled(_SIGNED_LINK)
+    forged = change(genuine)
+    assert forged != genuine
+
+    report = detect_html(forged, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == violation
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda h: h.replace("</p>", "</span></p>", 1),
+        lambda h: h.replace("</p>", "</em></p>", 1),
+        lambda h: "  \n<!DOCTYPE html>" + h,
+        # html5lib copies a root's attributes onto the root it implied.
+        lambda h: f'<html lang="en"><body>{h}</body></html>',
+    ],
+    ids=["stray-span", "stray-em", "leading-space-doctype", "root-attributes"],
+)
+def test_tokens_the_parser_drops_without_text_still_verify(change) -> None:
+    genuine = _labelled(_SIGNED_LINK)
+
+    report = detect_html(change(genuine), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+    assert report.disallowed_markup is None
+
+
+def test_a_second_root_value_the_parser_drops_is_a_violation() -> None:
+    document = '<html lang="en"><body><p>x</p><html lang="fr"></body></html>'
+    names = [v.name for v in scan_html(document).violations]
+
+    assert "<html>[ignored]" in names
+
+
+def test_a_second_root_attribute_the_root_lacks_is_checked_on_the_root() -> None:
+    document = '<html lang="en"><body><p>x</p><html dir="ltr"></body></html>'
+    names = [v.name for v in scan_html(document).violations]
+
+    assert "<html>[ignored]" not in names
 
 
 def test_free_text_in_a_shash_value_is_unmarked_content() -> None:

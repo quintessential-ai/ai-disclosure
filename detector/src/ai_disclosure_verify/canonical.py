@@ -46,6 +46,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from xml.etree.ElementTree import Element
 
+    # html5lib ships no type stubs here: a token is a plain dict.
+    _Token = dict[str, Any]
+
 # The canonicalisation the issuer signs messages under. A detector also
 # accepts text-links/1, which keeps each URL as written; text-links/2 writes
 # each http and https URL in its WHATWG serialisation (``serialise_url``).
@@ -255,9 +258,36 @@ class _TreeBuilder(_EtreeBuilder):
     def reset(self) -> None:
         super().reset()
         self.fostered: list[Element] = []
+        # Tokens the parser drops, each with the element open when it came
+        # (None before the root exists), so the walk can place the violation.
+        self.discarded: list[tuple[Element | None, str]] = []
+        # The start tag being processed, and whether an element was built
+        # from it; one that builds nothing was ignored.
+        self.pending: Any = None
+        self.pending_used = False
         self.inserted = 0
         self.copied = 0
         self.scans = 0
+
+    def current_anchor(self) -> Element | None:
+        """The element a token arriving now would be placed in, or None before the root."""
+        return self.openElements[-1]._element if self.openElements else None
+
+    def discard(self, name: str, anchor: Element | None) -> None:
+        """Record a violation ``name`` for a token the parser drops."""
+        self.discarded.append((anchor, name))
+
+    def _use(self, token: Any) -> None:
+        if token is self.pending:
+            self.pending_used = True
+
+    def insertRoot(self, token: Any) -> None:
+        self._use(token)
+        super().insertRoot(token)
+
+    def createElement(self, token: Any) -> Any:
+        self._use(token)
+        return super().createElement(token)
 
     def charge(self, copied: int) -> None:
         """Count ``copied`` characters of string building against ``max_copied``."""
@@ -268,10 +298,12 @@ class _TreeBuilder(_EtreeBuilder):
 
     def insertElementNormal(self, token: Any) -> Any:
         self._check_depth()
+        self._use(token)
         return super().insertElementNormal(token)
 
     def insertElementTable(self, token: Any) -> Any:
         self._check_depth()
+        self._use(token)
         return super().insertElementTable(token)
 
     def insertText(self, data: str, parent: Any = None) -> None:
@@ -332,6 +364,7 @@ class _Tokenizer(HTMLTokenizer):
         parser: Any = self.parser
         tree = parser.tree
         finished = None
+        self._seen_token = False
         while self.state():
             token = self.currentToken
             if token is not None and token is not finished:
@@ -347,7 +380,41 @@ class _Tokenizer(HTMLTokenizer):
                 queued = self.tokenQueue.popleft()
                 if queued is token:
                     finished = token
+                anchor = self._note_discards(queued, tree)
+                before = _tree_state(tree)
                 yield queued
+                # Resumed once the tree builder has processed ``queued``.
+                if queued is tree.pending:
+                    if not tree.pending_used and _start_tag_dropped(queued, tree):
+                        tree.discard(f"<{queued['name']}>[ignored]", anchor)
+                    tree.pending = None
+                elif (
+                    queued["type"] == _END_TAG_TOKEN
+                    and not queued["data"]
+                    and queued["name"] not in _NAMED_ELEMENTS
+                    and _tree_state(tree) == before
+                ):
+                    # Ignored: it closed nothing and inserted nothing.
+                    tree.discard(f"</{queued['name']}>", anchor)
+
+    def _note_discards(self, token: _Token, tree: Any) -> Element | None:
+        """Record what the parser will drop of ``token``; the element it arrives in."""
+        anchor = tree.current_anchor()
+        kind = token["type"]
+        if kind == _DOCTYPE_TOKEN:
+            # Only a correct doctype as the first token is kept and checked;
+            # html5lib drops a later one, and the bogus part of an incorrect one.
+            if self._seen_token or not token.get("correct", False):
+                tree.discard("!doctype", anchor)
+        elif kind == _END_TAG_TOKEN:
+            if token["data"]:
+                tree.discard(f"</{token['name']}>[attributes]", anchor)
+        elif kind == _START_TAG_TOKEN:
+            tree.pending = token
+            tree.pending_used = False
+        if kind not in (_SPACE_TOKEN, _PARSE_ERROR):
+            self._seen_token = True
+        return anchor
 
     def beforeAttributeNameState(self) -> bool:
         result = super().beforeAttributeNameState()
@@ -370,6 +437,36 @@ class _Tokenizer(HTMLTokenizer):
 _PARSE_ERROR = tokenTypes["ParseError"]
 _COMMENT_TOKEN = tokenTypes["Comment"]
 _DOCTYPE_TOKEN = tokenTypes["Doctype"]
+_START_TAG_TOKEN = tokenTypes["StartTag"]
+_END_TAG_TOKEN = tokenTypes["EndTag"]
+_SPACE_TOKEN = tokenTypes["SpaceCharacters"]
+# Tag names a dropped tag may carry: they hold no text of their own.
+_NAMED_ELEMENTS = ALLOWED_ELEMENTS | SCAFFOLDING | HEAD_ELEMENTS
+
+
+def _start_tag_dropped(token: _Token, tree: Any) -> bool:
+    """True when a start tag the builder built nothing from carries a name or value it dropped.
+
+    html5lib builds no element from an ``html`` or ``body`` tag after the
+    first; it copies each attribute the element lacks onto it and drops the
+    others' values.
+    """
+    name = token["name"]
+    attributes = token["data"]
+    if not isinstance(attributes, dict):
+        return True
+    if name in ("html", "body"):
+        target = next((e for e in tree.openElements if e.name == name), None)
+        if target is not None:
+            kept = target._element.attrib
+            return any(kept.get(key) != value for key, value in attributes.items())
+    return bool(attributes) or name not in _NAMED_ELEMENTS
+
+
+def _tree_state(tree: Any) -> tuple[int, int, int]:
+    """The open-element stack and the insertion count: unchanged by a token the builder ignored."""
+    top = id(tree.openElements[-1]) if tree.openElements else 0
+    return len(tree.openElements), top, tree.inserted
 
 
 def _building_length(token: Mapping[str, Any]) -> int:
@@ -392,9 +489,17 @@ class _Parser(html5lib.HTMLParser):
         super().reset()
 
 
+@dataclass(frozen=True)
+class _ParseNotes:
+    """What the parser recorded beside the tree: foster parenting and dropped tokens."""
+
+    fostered: list[Element]
+    discarded: list[tuple[Element | None, str]]
+
+
 def _parse_document(
     document: str, builder: type[_TreeBuilder]
-) -> tuple[Element, list[Element]]:
+) -> tuple[Element, _ParseNotes]:
     """Parse ``document`` within the caps.
 
     Raises:
@@ -419,7 +524,7 @@ def _parse_document(
         # html5lib asserts on some inputs; any failure reads as unparseable.
         msg = f"the HTML parser failed: {type(exc).__name__}"
         raise UnparseableHtmlError(msg) from exc
-    return root, parser.tree.fostered
+    return root, _ParseNotes(parser.tree.fostered, parser.tree.discarded)
 
 
 def attribute_allowed(tag: str, name: str, value: str) -> bool:
@@ -931,8 +1036,8 @@ def scan_html(document: str, encoding: str | None = None) -> DocumentScan:
             ``MAX_NESTED_CONTAINERS``), or the parser or the walk failed on it.
 
     """
-    root, fostered = _parse_document(document, _TreeBuilder)
-    scan = _scan(root, fostered, encoding)
+    root, notes = _parse_document(document, _TreeBuilder)
+    scan = _scan(root, notes, encoding)
     # The parser decodes a character reference the prescan reads as written,
     # and past the prescan's 1024 bytes a browser may still act on a meta.
     # Read without a parser, as the prescan reads tags: a meta it skips, in
@@ -945,9 +1050,9 @@ def scan_html(document: str, encoding: str | None = None) -> DocumentScan:
 
 
 def _scan(
-    root: Element, fostered: list[Element], encoding: str | None = None
+    root: Element, notes: _ParseNotes, encoding: str | None = None
 ) -> DocumentScan:
-    walker = _Walker(fostered, encoding)
+    walker = _Walker(notes, encoding)
     try:
         walker.walk(root)
     except UnparseableHtmlError:
@@ -1048,7 +1153,7 @@ class _Context:
 class _Walker:
     """Pre-order walk of a parsed document: items, regions, markers and violations."""
 
-    def __init__(self, fostered: list[Element], encoding: str | None = None) -> None:
+    def __init__(self, notes: _ParseNotes, encoding: str | None = None) -> None:
         self.regions: dict[str, ContentRegion] = {}
         self.markers: list[BodyMarker] = []
         self.items: list[tuple[str, str]] = []
@@ -1057,8 +1162,17 @@ class _Walker:
         self.content_items: dict[str | None, int] = {}
         self.hidden_blocks: list[int] = []
         self._fostered: dict[int, int] = {}
-        for anchor in fostered:
+        for anchor in notes.fostered:
             self._fostered[id(anchor)] = self._fostered.get(id(anchor), 0) + 1
+        # Dropped tokens by the element they arrived in; those before the
+        # root are outside everything.
+        self._document_discards: list[str] = []
+        self._discarded: dict[int, list[str]] = {}
+        for element, name in notes.discarded:
+            if element is None:
+                self._document_discards.append(name)
+            else:
+                self._discarded.setdefault(id(element), []).append(name)
         self._open: list[tuple[ContentRegion, Element]] = []
         self._blockquotes: list[Element] = []
         self._seen_content = False
@@ -1068,6 +1182,8 @@ class _Walker:
     def walk(self, root: Element) -> None:
         """Walk ``root``; iterative, so a deeply nested message cannot exhaust the stack."""
         stack: list[tuple[str, Element, _Context]] = [("node", root, _Context())]
+        for name in self._document_discards:
+            self._violation(name)
         while stack:
             step, element, context = stack.pop()
             if step == "tail":
@@ -1082,6 +1198,11 @@ class _Walker:
                     self._violation("!doctype")
             elif isinstance(element.tag, str):
                 self._visit(element, context, stack)
+        # An element the parser later removed (a body a frameset replaced)
+        # is not visited; its dropped tokens are still violations.
+        for names in self._discarded.values():
+            for name in names:
+                self._violation(name)
         if self._fostered:
             # Every anchor is in the tree, so the walk visits it; an unvisited
             # one means the tree is not what the parser was assumed to build.
@@ -1109,6 +1230,8 @@ class _Walker:
             self.elements[outermost] = self.elements.get(outermost, 0) + 1
         for _ in range(self._fostered.pop(id(element), 0)):
             self._violation("#foster-parented")
+        for name in self._discarded.pop(id(element), ()):
+            self._violation(name)
         if html_element and context.rendered:
             self._emit_attributes(element, local)
         stack.append(("leave", element, context))

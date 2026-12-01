@@ -303,6 +303,29 @@ Frameset), alone or with that DTD's standard system identifier. Identifiers
 are matched exactly. Any other doctype is a violation, `!doctype`: its name
 and identifiers are outside the digest.
 
+**Tokens the parser discards.** The HTML parser drops some tokens before or
+while it builds the tree, so a walk of the tree never sees them. Each of these
+is a violation where it occurs:
+
+- a doctype that is not the first token of the document (leading ASCII
+  whitespace aside), or that the tokenizer marks incorrect (anything after its
+  name or identifiers): `!doctype`;
+- an end tag carrying any attribute, bare words included:
+  `</name>[attributes]`;
+- a start tag the tree builder ignores, building no element from it (a
+  `frameset` after content, `head` inside `body`, a table cell outside a
+  table), when it carries an attribute or its name is not an allowed element,
+  `html`, `head`, `body`, `title` or `meta`: `<name>[ignored]`. A later
+  `html` or `body` tag, whose attributes the parser copies onto the existing
+  element, counts as ignored only when one of its values is dropped because
+  the element already has that attribute;
+- an end tag the tree builder ignores, closing and inserting nothing, whose
+  name is not one of those: `</name>`.
+
+A stray end tag of an allowed element, such as `</span>` with no `span` open,
+carries no text and is not a violation. Other parse errors, such as a missing
+doctype or misnested tags, are not violations: real mail produces them.
+
 **Our own structure**, exactly:
 
 - the content container is a `div` whose only attribute is
