@@ -224,7 +224,7 @@ not fit.
 
 | Element | Attributes |
 | --- | --- |
-| any | `lang`, empty or `[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*`, at most 64 characters |
+| any | `lang`, empty, `x-none` (Word writes it), or a primary language of 2–3 ASCII letters, optionally followed by `-` and a script of 4 ASCII letters, then optionally by `-` and a region of 2 ASCII letters or 3 ASCII digits; ASCII case-insensitive. No variants or extensions: they could spell hyphenated words |
 | `html`, `body` | `dir`, only with the value `ltr` (ASCII case-insensitive). Nowhere else: on a `span`, `dir` isolates digit groups and shows them in reverse order ("2000 3000" as "3000 2000") without adding a character |
 | `a` | `href`, `title` |
 | `img` | `src`, `alt` (no size: a zero size hides a signed image) |
@@ -239,11 +239,13 @@ exactly the `href` so preprocessed, or, when that `href` is a strictly valid
 Safe Links wrapper, exactly its `url` target so preprocessed. The comparison
 is of plain strings: no percent-decoding or percent-encoding, no case folding,
 no dot-segment resolution, and `originalsrc` itself is never unwrapped. An
-`originalsrc` on an `a` without `href` does not fit. `shash` is 1–512 characters of `A`–`Z`, `a`–`z`,
-`0`–`9`, `+`, `/`, `=`, `_` and `-`. An ignored value is not part of the digest
-and never a violation. One that does not fit is a violation, `a[originalsrc]`
-or `a[shash]`. The signature does not cover the `shash` value, so a `shash`
-that fits can still hold a short opaque value the sender did not sign.
+`originalsrc` on an `a` without `href` does not fit. `shash` fits only on an
+`a` whose `originalsrc` fits, as 1–88 characters of standard base64: `A`–`Z`,
+`a`–`z`, `0`–`9`, `+` and `/`, then at most two `=`. An ignored value is not
+part of the digest and never a violation. One that does not fit is a
+violation, `a[originalsrc]` or `a[shash]`. A `shash` that fits can still spell
+up to 88 characters of run-together words; it is not signed and not vouched
+for.
 
 **Reading the bytes.** A bare HTML file, or an email's HTML part after its
 transfer encoding is undone, is decoded once, by the first of: a byte order
@@ -284,6 +286,22 @@ letters, digits, `+`, `-` or `.`. It is compared ASCII case-insensitively.
 bytes). A URL without a scheme (empty, relative, `//host`) is a
 violation. When the URL is a strictly valid Safe Links URL, the target it
 carries must pass the same check.
+
+**Dot segments.** An `http` or `https` URL in `href` or `src`, or the target
+of a strictly valid Safe Links URL there, whose path as written (after the
+same preprocessing) has a `.` or `..` segment, `%2e` forms included in any
+case, is a violation `a[href]` or `img[src]`. Serialisation removes such a
+segment, and any text in the segment before it, so that text would not reach
+the digest. Host case, a default port and percent-encoding, which
+serialisation also changes, stay allowed: they remove no text.
+
+**Doctype.** A doctype fits only when its name is `html` (ASCII
+case-insensitive) and its identifiers are absent, `about:legacy-compat` as the
+system identifier alone, or one of the W3C public identifiers for HTML 4.0 and
+4.01 (Strict, Transitional, Frameset) and XHTML 1.0 (Strict, Transitional,
+Frameset), alone or with that DTD's standard system identifier. Identifiers
+are matched exactly. Any other doctype is a violation, `!doctype`: its name
+and identifiers are outside the digest.
 
 **Our own structure**, exactly:
 

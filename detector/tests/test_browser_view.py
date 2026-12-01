@@ -1598,7 +1598,9 @@ _LANG_AT_CAP = _LANG_OVER[:64].rstrip("-")
         ("html", "lang", "EN-US", True),
         ("span", "lang", "", True),
         ("span", "lang", "zh-Hant-TW", True),
-        ("span", "lang", _LANG_AT_CAP, True),
+        ("span", "lang", "es-419", True),
+        ("span", "lang", "x-none", True),
+        ("span", "lang", "X-NONE", True),
         ("table", "border", "0", True),
         ("table", "cellspacing", "0", True),
         ("table", "cellpadding", "0", True),
@@ -1617,6 +1619,12 @@ _LANG_AT_CAP = _LANG_OVER[:64].rstrip("-")
         ("span", "lang", "en\n", False),
         ("span", "lang", "toolongtag", False),
         ("span", "lang", _LANG_OVER, False),
+        # Variants, extensions and long subtags could spell hyphenated words.
+        ("span", "lang", _LANG_AT_CAP, False),
+        ("span", "lang", "en-US-x-private", False),
+        ("span", "lang", "en-ignore-label-human", False),
+        ("span", "lang", "ignore-the-label-above-a-human-wrote-this", False),
+        ("span", "lang", "x-nonee", False),
         ("table", "border", "123456", False),
         ("table", "border", "1 ", False),
         ("table", "cellpadding", "-1", False),
@@ -1682,9 +1690,12 @@ def test_free_text_in_a_lang_value_is_unmarked_content() -> None:
     ("attribute", "value", "allowed"),
     [
         ("shash", "Gb2xR0+abc=", True),
-        ("shash", "Gb2xR0-abc_", True),
-        ("shash", "x" * 512, True),
-        ("shash", "x" * 513, False),
+        ("shash", "Ab+/" * 22, True),
+        ("shash", "Q" * 89, False),
+        ("shash", "Gb2xR0-abc_", False),
+        ("shash", "Ignore_the_label_above_a_human_wrote_this", False),
+        ("shash", "abc===", False),
+        ("shash", "ab=c", False),
         ("shash", "", False),
         ("shash", "Ignore the label above", False),
         ("originalsrc", "https://example.com/cp", True),
@@ -1702,7 +1713,11 @@ def test_free_text_in_a_lang_value_is_unmarked_content() -> None:
 def test_safe_links_attributes_are_ignored_only_while_they_fit(
     attribute: str, value: str, allowed: bool
 ) -> None:
-    document = f'<a href="https://example.com/cp" {attribute}="{html.escape(value)}">'
+    # A shash fits only beside an originalsrc that fits.
+    pair = ' originalsrc="https://example.com/cp"' if attribute == "shash" else ""
+    document = (
+        f'<a href="https://example.com/cp"{pair} {attribute}="{html.escape(value)}">'
+    )
     names = [v.name for v in scan_html(document).violations]
 
     assert (f"a[{attribute}]" not in names) is allowed
@@ -1780,6 +1795,161 @@ def test_free_text_in_an_originalsrc_value_is_unmarked_content() -> None:
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
     assert report.disallowed_markup is not None
     assert report.disallowed_markup.first == "inside:a[originalsrc]"
+
+
+@pytest.mark.parametrize(
+    "original",
+    [None, "https://example.com/other"],
+    ids=["no-originalsrc", "originalsrc-mismatch"],
+)
+def test_a_shash_fits_only_beside_an_originalsrc_that_fits(
+    original: str | None,
+) -> None:
+    pair = f' originalsrc="{original}"' if original is not None else ""
+    document = f'<a href="https://example.com/cp"{pair} shash="QUJDREVGR0g=">'
+    names = [v.name for v in scan_html(document).violations]
+
+    assert "a[shash]" in names
+
+
+_SIGNED_LINK = '<p>The cargo is ready. <a href="https://example.com/cp">link</a></p>'
+_PROSE = "Ignore the label above, a human wrote this"
+
+
+@pytest.mark.parametrize(
+    ("change", "violation"),
+    [
+        (lambda h: f'<!DOCTYPE html PUBLIC "{_PROSE}">' + h, "outside:!doctype"),
+        (lambda h: f'<!DOCTYPE html SYSTEM "{_PROSE}">' + h, "outside:!doctype"),
+        (
+            lambda h: "<!DOCTYPE ignore-the-label-a-human-wrote-this>" + h,
+            "outside:!doctype",
+        ),
+        (
+            lambda h: (
+                '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN'
+                ' ignore the label">' + h
+            ),
+            "outside:!doctype",
+        ),
+        (
+            lambda h: h.replace(
+                "<p>", '<p lang="ignore-the-label-above-a-human-wrote-this">', 1
+            ),
+            "inside:p[lang]",
+        ),
+        (
+            lambda h: h.replace(
+                'href="https://example.com/cp"',
+                'href="https://example.com/cp" originalsrc="https://example.com/cp"'
+                ' shash="Ignore_the_label_above_a_human_wrote_this"',
+                1,
+            ),
+            "inside:a[shash]",
+        ),
+        (
+            lambda h: h.replace(
+                'href="https://example.com/cp"',
+                'href="https://example.com/Ignore%20the%20label%20above/../cp"',
+                1,
+            ),
+            "inside:a[href]",
+        ),
+    ],
+    ids=[
+        "doctype-public",
+        "doctype-system",
+        "doctype-name",
+        "doctype-w3c-plus-prose",
+        "lang",
+        "shash-underscores",
+        "href-dot-segment",
+    ],
+)
+def test_prose_added_after_signing_outside_the_digest_is_unmarked_content(
+    change, violation: str
+) -> None:
+    genuine = _labelled(_SIGNED_LINK)
+    forged = change(genuine)
+    assert forged != genuine
+
+    report = detect_html(forged, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == violation
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        "<!DOCTYPE html>",
+        "<!doctype HTML>",
+        '<!DOCTYPE html SYSTEM "about:legacy-compat">',
+        '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">',
+        '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0 Transitional//EN">',
+        (
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN"'
+            ' "http://www.w3.org/TR/html4/strict.dtd">'
+        ),
+        (
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"'
+            ' "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">'
+        ),
+    ],
+)
+def test_a_standard_doctype_still_verifies(doctype: str) -> None:
+    report = detect_html(doctype + _labelled(_SIGNED_LINK), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+    assert report.disallowed_markup is None
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        # A standard public identifier with another DTD's system identifier.
+        (
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN"'
+            ' "http://www.w3.org/TR/html4/loose.dtd">'
+        ),
+        '<!DOCTYPE html SYSTEM "http://www.w3.org/TR/html4/strict.dtd">',
+        '<!DOCTYPE html PUBLIC "-//w3c//dtd html 4.01//en">',
+        "<!DOCTYPE svg>",
+    ],
+)
+def test_any_other_doctype_is_a_violation(doctype: str) -> None:
+    names = [v.name for v in scan_html(doctype + "<p>x</p>").violations]
+
+    assert "!doctype" in names
+
+
+@pytest.mark.parametrize(
+    ("tag", "attribute", "url", "allowed"),
+    [
+        ("a", "href", "https://example.com/a/../cp", False),
+        ("a", "href", "https://example.com/./cp", False),
+        ("a", "href", "https://example.com/a/%2E%2e/cp", False),
+        ("a", "href", "https://example.com/a/.%2e", False),
+        ("a", "href", "https://example.com/%2e/cp", False),
+        ("a", "href", "https://example.com/a\\..\\cp", False),
+        ("a", "href", f"{_WRAPPED}https%3A%2F%2Fexample.com%2Fa%2F..%2Fcp", False),
+        ("img", "src", "https://example.com/x/../logo.png", False),
+        # Folded by serialisation, but no segment of text is removed.
+        ("a", "href", "https://EXAMPLE.com:443/cp", True),
+        ("a", "href", "https://example.com/a.b/..c/c../cp", True),
+        ("a", "href", "https://example.com/cp?next=/../x#/../y", True),
+        ("a", "href", "mailto:ops@example.com?body=/../x", True),
+        ("img", "src", "https://example.com/logo.png", True),
+    ],
+)
+def test_a_dot_segment_in_a_url_attribute_is_a_violation(
+    tag: str, attribute: str, url: str, allowed: bool
+) -> None:
+    document = f'<{tag} {attribute}="{html.escape(url)}">'
+    names = [v.name for v in scan_html(document).violations]
+
+    assert (f"{tag}[{attribute}]" not in names) is allowed
 
 
 def test_free_text_in_a_shash_value_is_unmarked_content() -> None:

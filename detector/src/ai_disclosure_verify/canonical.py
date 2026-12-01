@@ -128,7 +128,13 @@ _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
 # re.ASCII keeps IGNORECASE from folding non-ASCII letters (U+017F, U+212A).
 _COUNT = re.compile(r"[0-9]{1,5}", re.ASCII)
 VALUE_GRAMMARS: dict[str, re.Pattern[str]] = {
-    "lang": re.compile(r"(?:[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)?", re.ASCII),
+    # A primary language, an optional script and an optional region; no
+    # variants or extensions, which could spell hyphenated words. ``x-none``
+    # is what Word writes for "no language".
+    "lang": re.compile(
+        r"(?:[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?|x-none)?",
+        re.ASCII | re.IGNORECASE,
+    ),
     "border": _COUNT,
     "cellpadding": _COUNT,
     "cellspacing": _COUNT,
@@ -142,8 +148,58 @@ VALUE_GRAMMARS: dict[str, re.Pattern[str]] = {
 }
 MAX_LANG_LENGTH = 64
 # An ignored attribute stays out of the digest only while its value fits:
-# Safe Links writes a URL and a base64 or base64url hash, never free text.
-_SHASH = re.compile(r"[A-Za-z0-9+/=_-]{1,512}", re.ASCII)
+# Safe Links writes a URL and a standard base64 hash, never free text.
+_SHASH = re.compile(r"(?=.{1,88}\Z)[A-Za-z0-9+/]+={0,2}", re.ASCII | re.DOTALL)
+
+# The doctypes a sender may write, as (public identifier, system identifier),
+# None for an absent one. Every other identifier would be free text outside
+# the digest.
+_DOCTYPE_IDS: frozenset[tuple[str | None, str | None]] = frozenset(
+    {
+        (None, None),
+        (None, "about:legacy-compat"),
+        *(
+            pair
+            for public, system in (
+                ("-//W3C//DTD HTML 4.01//EN", "http://www.w3.org/TR/html4/strict.dtd"),
+                (
+                    "-//W3C//DTD HTML 4.01 Transitional//EN",
+                    "http://www.w3.org/TR/html4/loose.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.01 Frameset//EN",
+                    "http://www.w3.org/TR/html4/frameset.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.0//EN",
+                    "http://www.w3.org/TR/REC-html40/strict.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.0 Transitional//EN",
+                    "http://www.w3.org/TR/REC-html40/loose.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.0 Frameset//EN",
+                    "http://www.w3.org/TR/REC-html40/frameset.dtd",
+                ),
+                (
+                    "-//W3C//DTD XHTML 1.0 Strict//EN",
+                    "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd",
+                ),
+                (
+                    "-//W3C//DTD XHTML 1.0 Transitional//EN",
+                    "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd",
+                ),
+                (
+                    "-//W3C//DTD XHTML 1.0 Frameset//EN",
+                    "http://www.w3.org/TR/xhtml1/DTD/xhtml1-frameset.dtd",
+                ),
+            )
+            # Exchange writes the public identifier alone.
+            for pair in ((public, system), (public, None))
+        ),
+    }
+)
 
 # Elements whose content a browser never renders as text. Matched by local
 # name in any namespace. Each is also a violation; this only decides what
@@ -372,7 +428,7 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
         return False
     schemes = URL_SCHEMES.get((tag, name))
     if schemes is not None:
-        return _scheme_allowed(value, schemes)
+        return _scheme_allowed(value, schemes) and not _has_dot_segment(value)
     if tag == "meta" and name == "http-equiv":
         return _ascii_folded(value) == "content-type"
     # A browser decodes a body that declares another charset differently from
@@ -481,19 +537,50 @@ def label_encoding(label: str) -> Literal["utf-8", "windows-1252"] | None:
     return None
 
 
-def ignored_value_fits(name: str, value: str, href: str | None) -> bool:
-    """True when an ignored Safe Links attribute holds what Safe Links writes.
+def ignored_value_fits(name: str, value: str, attributes: Mapping[str, str]) -> bool:
+    """True when an ignored Safe Links attribute on an ``a`` holds what Safe Links writes.
 
     ``originalsrc`` fits only when, after WHATWG preprocessing, it is exactly
     the link's target: the preprocessed ``href``, or the preprocessed target a
     strictly valid Safe Links ``href`` wraps. The comparison is of plain
     strings, and ``originalsrc`` is never unwrapped: any lossy step (dot
     segments, case folding, a wrapper's other parameters) could hide text the
-    digest does not cover.
+    digest does not cover. ``shash`` fits only as standard base64 of at most
+    88 characters, on an ``a`` whose ``originalsrc`` fits.
     """
+    href = attributes.get("href")
     if name == "originalsrc":
         return href is not None and _preprocess_url(value) == _link_target(href)
-    return _SHASH.fullmatch(value) is not None
+    original = attributes.get("originalsrc")
+    return (
+        _SHASH.fullmatch(value) is not None
+        and original is not None
+        and ignored_value_fits("originalsrc", original, attributes)
+    )
+
+
+def _has_dot_segment(value: str) -> bool:
+    """True when an http(s) URL, or the Safe Links target it wraps, has a ``.`` or ``..`` path segment.
+
+    Serialisation resolves those segments, so text in a segment they remove
+    would not reach the digest.
+    """
+    url = _preprocess_url(value)
+    target = _safelinks_target(url)
+    return any(
+        segment.translate(_ASCII_LOWER) in _SINGLE_DOT | _DOUBLE_DOT
+        for candidate in (url, None if target is None else _preprocess_url(target))
+        if candidate is not None
+        for segment in _http_path(candidate).replace("\\", "/").split("/")
+    )
+
+
+def _http_path(url: str) -> str:
+    """The path of an http(s) URL as written, else the empty string."""
+    match = _SPECIAL_AUTHORITY.match(url)
+    if match is None or match.group(1).translate(_ASCII_LOWER) not in _DEFAULT_PORTS:
+        return ""
+    return re.split(r"[?#]", match.group(3), maxsplit=1)[0]
 
 
 def _link_target(href: str) -> str:
@@ -927,6 +1014,13 @@ def _safelinks_target(url: str) -> str | None:
     return None
 
 
+def _doctype_allowed(element: Element) -> bool:
+    """True for a doctype named ``html`` with identifiers from ``_DOCTYPE_IDS``."""
+    name = (element.text or "").translate(_ASCII_LOWER)
+    ids = (element.get("publicId") or None, element.get("systemId") or None)
+    return name == "html" and ids in _DOCTYPE_IDS
+
+
 def _token_mid(value: str) -> str | None:
     """The ``mid`` claim of ``value`` read as a compact JWS, unverified; else None."""
     try:
@@ -983,7 +1077,10 @@ class _Walker:
                 self._leave(element)
             elif element.tag is _COMMENT:
                 self._violation("#comment")
-            elif isinstance(element.tag, str) and element.tag != _DOCTYPE:
+            elif element.tag == _DOCTYPE:
+                if not _doctype_allowed(element):
+                    self._violation("!doctype")
+            elif isinstance(element.tag, str):
                 self._visit(element, context, stack)
         if self._fostered:
             # Every anchor is in the tree, so the walk visits it; an unvisited
@@ -1070,7 +1167,7 @@ class _Walker:
             if name == CONTENT_ATTR:
                 continue
             if name in ignored:
-                if not ignored_value_fits(name, value, attributes.get("href")):
+                if not ignored_value_fits(name, value, attributes):
                     self._violation(f"{local}[{name}]")
                 continue
             if container or not attribute_allowed(local, name, value):
