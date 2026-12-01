@@ -326,6 +326,10 @@ is a violation where it occurs:
 - a start tag repeating an attribute name (ASCII case-insensitive), with
   equal values or not: the parser keeps the first value and drops the rest
   unread, `<name>[duplicate-attribute]`.
+- a start or end tag the input ends inside, before its `>`: the parser drops
+  it whole, `<name>[truncated]` or `</name>[truncated]` (`<>[truncated]` with
+  no name yet). A comment or doctype the input ends inside is already
+  `#comment` or `!doctype`.
 
 A stray end tag of an allowed element, such as `</span>` with no `span` open,
 carries no text and is not a violation. Other parse errors, such as a missing

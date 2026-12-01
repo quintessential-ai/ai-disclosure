@@ -2064,6 +2064,76 @@ def test_prose_the_tokenizer_skips_in_a_doctype_is_unmarked_content(
     assert report.disallowed_markup.first == "outside:!doctype"
 
 
+_NOTE = "Please note this text was written by a person"
+
+
+@pytest.mark.parametrize(
+    ("tail", "violation"),
+    [
+        (f"<span {_NOTE}", "outside:<span>[truncated]"),
+        ("<span ", "outside:<span>[truncated]"),
+        ("<span title ", "outside:<span>[truncated]"),
+        ("<span title=", "outside:<span>[truncated]"),
+        (f'<span title="{_NOTE}', "outside:<span>[truncated]"),
+        (f"<span title='{_NOTE}", "outside:<span>[truncated]"),
+        (f"<span title={_NOTE.replace(' ', '-')}", "outside:<span>[truncated]"),
+        ('<span title="x"', "outside:<span>[truncated]"),
+        ('<span title="x"/', "outside:<span>[truncated]"),
+        (f'</p title="{_NOTE}', "outside:</p>[truncated]"),
+        (f"<{_NOTE.replace(' ', chr(0xA0))}", None),
+    ],
+    ids=[
+        "attribute-name",
+        "before-attribute-name",
+        "after-attribute-name",
+        "before-value",
+        "double-quoted-value",
+        "single-quoted-value",
+        "unquoted-value",
+        "after-value",
+        "after-solidus",
+        "end-tag",
+        "tag-name",
+    ],
+)
+def test_a_tag_the_input_ends_inside_is_unmarked_content(
+    tail: str, violation: str | None
+) -> None:
+    report = detect_html(_labelled(_SIGNED_LINK) + tail, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    first = report.disallowed_markup.first
+    if violation is None:
+        assert first.startswith("outside:<please") and first.endswith(">[truncated]")
+    else:
+        assert first == violation
+
+
+@pytest.mark.parametrize(
+    ("tail", "violation"),
+    [(f"<!-- {_NOTE}", "#comment"), (f"<!DOCTYPE html {_NOTE}", "!doctype")],
+    ids=["comment", "doctype"],
+)
+def test_a_comment_or_doctype_the_input_ends_inside_is_already_a_violation(
+    tail: str, violation: str
+) -> None:
+    names = [v.name for v in scan_html(f"<p>x</p>{tail}").violations]
+
+    assert violation in names
+    assert not any(name.endswith("[truncated]") for name in names)
+
+
+def test_a_body_ending_cleanly_on_a_closed_tag_still_verifies() -> None:
+    genuine = _labelled(_SIGNED_LINK)
+    assert genuine.rstrip().endswith(">")
+
+    report = detect_html(genuine + "\n", KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+    assert report.disallowed_markup is None
+
+
 def _doctype(public: str | None, system: str | None) -> str:
     if public is None:
         return (

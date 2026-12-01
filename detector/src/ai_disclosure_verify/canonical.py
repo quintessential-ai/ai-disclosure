@@ -409,6 +409,16 @@ class _Tokenizer(HTMLTokenizer):
                 ):
                     # Ignored: it closed nothing and inserted nothing.
                     tree.discard(f"</{queued['name']}>", anchor)
+        # At the end of input html5lib drops a tag still open, unread.
+        token = self.currentToken
+        if (
+            token is not None
+            and token is not finished
+            and token.get("type") in (_START_TAG_TOKEN, _END_TAG_TOKEN)
+        ):
+            slash = "/" if token["type"] == _END_TAG_TOKEN else ""
+            name = str(token.get("name") or "").translate(_ASCII_LOWER)
+            tree.discard(f"<{slash}{name}>[truncated]", tree.current_anchor())
 
     def _note_discards(self, token: _Token, tree: Any) -> Element | None:
         """Record what the parser will drop of ``token``; the element it arrives in."""
