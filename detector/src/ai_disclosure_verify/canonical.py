@@ -391,13 +391,25 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
 
 
 def _content_allowed(value: str) -> bool:
-    """A meta ``content`` with ASCII parameter names and no charset but UTF-8."""
-    if not all(segment.partition("=")[0].isascii() for segment in value.split(";")):
+    """A meta ``content`` that is ``text/html``, optionally with a UTF-8 charset.
+
+    Nothing else fits: an allowed meta is scaffolding outside the digest, so
+    any other parameter, type or trailing text would be unsigned free text.
+    """
+    match = _META_CONTENT.fullmatch(_ascii_folded(value))
+    if match is None:
         return False
-    declared = content_charsets(value)
-    return not declared or (
-        len(declared) == 1 and label_encoding(declared[0]) == "utf-8"
-    )
+    label = next((group for group in match.groups() if group is not None), None)
+    return label is None or label in _UTF8_LABELS
+
+
+# The only meta ``content`` forms allowed, after ASCII trimming and folding:
+# ``text/html``, optionally ``;``, ASCII whitespace and one charset label,
+# bare or quoted.
+_META_CONTENT = re.compile(
+    r"""text/html(?:;[\t\n\f\r ]*charset=(?:"([a-z0-9_.:-]+)"|'([a-z0-9_.:-]+)'|([a-z0-9_.:-]+)))?""",
+    re.ASCII,
+)
 
 
 def content_charsets(value: str) -> list[str]:
