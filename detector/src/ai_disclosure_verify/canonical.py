@@ -113,7 +113,7 @@ ELEMENT_ATTRIBUTES: dict[str, frozenset[str]] = {
     # A charset declaration only: Exchange adds one to every HTML body.
     "meta": frozenset({"charset", "http-equiv", "content"}),
 }
-# Outlook's Safe Links attributes: dropped, never a violation.
+# Outlook's Safe Links attributes: dropped while they fit ``ignored_value_fits``.
 IGNORED_ATTRIBUTES: dict[str, frozenset[str]] = {
     "a": frozenset({"originalsrc", "shash"}),
 }
@@ -469,11 +469,22 @@ def label_encoding(label: str) -> Literal["utf-8", "windows-1252"] | None:
     return None
 
 
-def ignored_value_fits(name: str, value: str) -> bool:
-    """True when an ignored Safe Links attribute holds what Safe Links writes."""
+def ignored_value_fits(name: str, value: str, href: str | None) -> bool:
+    """True when an ignored Safe Links attribute holds what Safe Links writes.
+
+    ``originalsrc`` fits only when it names the link's digested target: the
+    ``href``, or the target a Safe Links ``href`` wraps, both normalised and
+    serialised as ``text-links/2`` reads them. Any other value would carry
+    text the digest does not cover.
+    """
     if name == "originalsrc":
-        return _scheme_allowed(value, URL_SCHEMES[("a", "href")])
+        return href is not None and _digested_url(value) == _digested_url(href)
     return _SHASH.fullmatch(value) is not None
+
+
+def _digested_url(value: str) -> str:
+    """A link URL as ``text-links/2`` digests it."""
+    return serialise_url(normalise_url(value))
 
 
 def _scheme_allowed(value: str, schemes: frozenset[str]) -> bool:
@@ -1043,7 +1054,7 @@ class _Walker:
             if name == CONTENT_ATTR:
                 continue
             if name in ignored:
-                if not ignored_value_fits(name, value):
+                if not ignored_value_fits(name, value, attributes.get("href")):
                     self._violation(f"{local}[{name}]")
                 continue
             if container or not attribute_allowed(local, name, value):

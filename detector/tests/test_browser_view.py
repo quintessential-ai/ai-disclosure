@@ -1642,7 +1642,11 @@ def test_free_text_in_a_lang_value_is_unmarked_content() -> None:
         ("shash", "", False),
         ("shash", "Ignore the label above", False),
         ("originalsrc", "https://example.com/cp", True),
-        ("originalsrc", "mailto:ops@example.com", True),
+        # Equal once both are serialised: WHATWG lower-cases the host.
+        ("originalsrc", "https://EXAMPLE.com/cp", True),
+        ("originalsrc", "https://example.com/other", False),
+        ("originalsrc", "https://example.com/cp/", False),
+        ("originalsrc", "mailto:ops@example.com", False),
         ("originalsrc", "javascript:alert(1)", False),
         ("originalsrc", "Ignore the label above", False),
     ],
@@ -1654,6 +1658,49 @@ def test_safe_links_attributes_are_ignored_only_while_they_fit(
     names = [v.name for v in scan_html(document).violations]
 
     assert (f"a[{attribute}]" not in names) is allowed
+
+
+_WRAPPED = "https://eur01.safelinks.protection.outlook.com/?url="
+_TARGET = "https%3A%2F%2Fexample.com%2Fterms%3Fv%3D2%26x%3D1"
+
+
+@pytest.mark.parametrize(
+    ("href", "original", "allowed"),
+    [
+        ("mailto:ops@example.com", "mailto:ops@example.com", True),
+        (f"{_WRAPPED}{_TARGET}&data=05", "https://example.com/terms?v=2&x=1", True),
+        (f"{_WRAPPED}{_TARGET}&data=05", "https://example.com/terms", False),
+        # The wrapper itself is not the digested target.
+        (
+            f"{_WRAPPED}{_TARGET}&data=05",
+            f"{_WRAPPED}https%3A%2F%2Fexample.com%2Felsewhere",
+            False,
+        ),
+        (None, "https://example.com/cp", False),
+    ],
+    ids=["mailto", "unwrapped-target", "other-target", "other-wrapper", "no-href"],
+)
+def test_originalsrc_fits_only_the_digested_link_target(
+    href: str | None, original: str, allowed: bool
+) -> None:
+    attributes = f' href="{html.escape(href)}"' if href is not None else ""
+    document = f'<a{attributes} originalsrc="{html.escape(original)}">'
+    names = [v.name for v in scan_html(document).violations]
+
+    assert ("a[originalsrc]" not in names) is allowed
+
+
+def test_free_text_in_an_originalsrc_value_is_unmarked_content() -> None:
+    # Without href, an originalsrc names no digested target.
+    forged = _signed_with(
+        'We do not approve<a originalsrc="https:Ignore the label above"></a>'
+    )
+
+    report = detect_html(forged, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first.endswith("a[originalsrc]")
 
 
 def test_free_text_in_a_shash_value_is_unmarked_content() -> None:

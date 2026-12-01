@@ -233,10 +233,15 @@ not fit.
 | `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with exactly one, holding such a label, and only when every parameter name is ASCII; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. Declarations in the document, `charset` and `content` alike, that name different encodings are a violation, `#conflicting-charset`. A `charset` or `content` value written with a character reference (any `&` in the markup as written) is a violation. |
 
 `originalsrc` and `shash` on `a` are ignored while their values fit what Safe
-Links writes: `originalsrc` passes the same check as `href`, and `shash` is 1–512
-characters of `A`–`Z`, `a`–`z`, `0`–`9`, `+`, `/`, `=`, `_` and `-`. An ignored
-value is not part of the digest and never a violation. One that does not fit
-is a violation, `a[originalsrc]` or `a[shash]`.
+Links writes. `originalsrc` fits only when it equals the link's digested
+target: the value is normalised and serialised as an `href` is for
+`text-links/2`, then compared with the `href` so read, which is the unwrapped
+target when the `href` is a Safe Links wrapper. An `originalsrc` on an `a`
+without `href` does not fit. `shash` is 1–512 characters of `A`–`Z`, `a`–`z`,
+`0`–`9`, `+`, `/`, `=`, `_` and `-`. An ignored value is not part of the digest
+and never a violation. One that does not fit is a violation, `a[originalsrc]`
+or `a[shash]`. The signature does not cover the `shash` value, so a `shash`
+that fits can still hold a short opaque value the sender did not sign.
 
 **Reading the bytes.** A bare HTML file, or an email's HTML part after its
 transfer encoding is undone, is decoded once, by the first of: a byte order
