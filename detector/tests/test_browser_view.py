@@ -2046,6 +2046,38 @@ def test_tokens_the_parser_drops_without_text_still_verify(change) -> None:
     assert report.disallowed_markup is None
 
 
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<a href="https://x.test/1" href="https://x.test/2">',
+        '<a href="https://x.test/1" href="https://x.test/1">',
+        '<p lang="en" LANG="en">',
+    ],
+    ids=["different-values", "equal-values", "case-folded-name"],
+)
+def test_a_repeated_attribute_name_is_a_violation(tag: str) -> None:
+    names = [v.name for v in scan_html(f"{tag}x").violations]
+
+    assert f"<{tag[1]}>[duplicate-attribute]" in names
+
+
+def test_prose_in_a_repeated_attribute_is_unmarked_content() -> None:
+    genuine = _labelled(_SIGNED_LINK)
+    forged = genuine.replace(
+        'href="https://example.com/cp"',
+        f'href="https://example.com/cp" href="{_PROSE}"',
+        1,
+    )
+    assert forged != genuine
+
+    report = detect_html(forged, KEYS)
+
+    # The first href is the one digested, so the marker still verifies.
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == "inside:<a>[duplicate-attribute]"
+
+
 def test_a_second_root_value_the_parser_drops_is_a_violation() -> None:
     document = '<html lang="en"><body><p>x</p><html lang="fr"></body></html>'
     names = [v.name for v in scan_html(document).violations]

@@ -365,6 +365,7 @@ class _Tokenizer(HTMLTokenizer):
         tree = parser.tree
         finished = None
         self._seen_token = False
+        self._duplicated: Any = None
         while self.state():
             token = self.currentToken
             if token is not None and token is not finished:
@@ -410,11 +411,24 @@ class _Tokenizer(HTMLTokenizer):
             if token["data"]:
                 tree.discard(f"</{token['name']}>[attributes]", anchor)
         elif kind == _START_TAG_TOKEN:
+            if token is self._duplicated:
+                tree.discard(f"<{token['name']}>[duplicate-attribute]", anchor)
             tree.pending = token
             tree.pending_used = False
         if kind not in (_SPACE_TOKEN, _PARSE_ERROR):
             self._seen_token = True
         return anchor
+
+    def emitCurrentToken(self) -> None:
+        # html5lib keeps the first of two attributes with one name and drops
+        # the other's value unread.
+        token = self.currentToken
+        if token is not None and token["type"] == _START_TAG_TOKEN:
+            data: Any = token["data"]
+            names = [name for name, _ in data]
+            if len(set(names)) != len(names):
+                self._duplicated = token
+        super().emitCurrentToken()
 
     def beforeAttributeNameState(self) -> bool:
         result = super().beforeAttributeNameState()

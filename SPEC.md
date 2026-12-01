@@ -321,6 +321,9 @@ is a violation where it occurs:
   the element already has that attribute;
 - an end tag the tree builder ignores, closing and inserting nothing, whose
   name is not one of those: `</name>`.
+- a start tag repeating an attribute name (ASCII case-insensitive), with
+  equal values or not: the parser keeps the first value and drops the rest
+  unread, `<name>[duplicate-attribute]`.
 
 A stray end tag of an allowed element, such as `</span>` with no `span` open,
 carries no text and is not a violation. Other parse errors, such as a missing
