@@ -472,19 +472,23 @@ def label_encoding(label: str) -> Literal["utf-8", "windows-1252"] | None:
 def ignored_value_fits(name: str, value: str, href: str | None) -> bool:
     """True when an ignored Safe Links attribute holds what Safe Links writes.
 
-    ``originalsrc`` fits only when it names the link's digested target: the
-    ``href``, or the target a Safe Links ``href`` wraps, both normalised and
-    serialised as ``text-links/2`` reads them. Any other value would carry
-    text the digest does not cover.
+    ``originalsrc`` fits only when, after WHATWG preprocessing, it is exactly
+    the link's target: the preprocessed ``href``, or the preprocessed target a
+    strictly valid Safe Links ``href`` wraps. The comparison is of plain
+    strings, and ``originalsrc`` is never unwrapped: any lossy step (dot
+    segments, case folding, a wrapper's other parameters) could hide text the
+    digest does not cover.
     """
     if name == "originalsrc":
-        return href is not None and _digested_url(value) == _digested_url(href)
+        return href is not None and _preprocess_url(value) == _link_target(href)
     return _SHASH.fullmatch(value) is not None
 
 
-def _digested_url(value: str) -> str:
-    """A link URL as ``text-links/2`` digests it."""
-    return serialise_url(normalise_url(value))
+def _link_target(href: str) -> str:
+    """The preprocessed ``href``, or the preprocessed target of a Safe Links ``href``."""
+    url = _preprocess_url(href)
+    target = _safelinks_target(url)
+    return url if target is None else _preprocess_url(target)
 
 
 def _scheme_allowed(value: str, schemes: frozenset[str]) -> bool:

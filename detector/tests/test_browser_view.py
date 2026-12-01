@@ -1642,8 +1642,10 @@ def test_free_text_in_a_lang_value_is_unmarked_content() -> None:
         ("shash", "", False),
         ("shash", "Ignore the label above", False),
         ("originalsrc", "https://example.com/cp", True),
-        # Equal once both are serialised: WHATWG lower-cases the host.
-        ("originalsrc", "https://EXAMPLE.com/cp", True),
+        # Exact strings only: a host-case variant does not fit.
+        ("originalsrc", "https://EXAMPLE.com/cp", False),
+        ("originalsrc", "https://example.com/Ignore the label above/../cp", False),
+        ("originalsrc", "https://example.com/./cp", False),
         ("originalsrc", "https://example.com/other", False),
         ("originalsrc", "https://example.com/cp/", False),
         ("originalsrc", "mailto:ops@example.com", False),
@@ -1676,9 +1678,22 @@ _TARGET = "https%3A%2F%2Fexample.com%2Fterms%3Fv%3D2%26x%3D1"
             f"{_WRAPPED}https%3A%2F%2Fexample.com%2Felsewhere",
             False,
         ),
+        # An originalsrc is never unwrapped, even to the href's own target.
+        (
+            "https://example.com/terms?v=2&x=1",
+            f"{_WRAPPED}{_TARGET}&data=Ignore the label above",
+            False,
+        ),
         (None, "https://example.com/cp", False),
     ],
-    ids=["mailto", "unwrapped-target", "other-target", "other-wrapper", "no-href"],
+    ids=[
+        "mailto",
+        "unwrapped-target",
+        "other-target",
+        "other-wrapper",
+        "wrapped-originalsrc",
+        "no-href",
+    ],
 )
 def test_originalsrc_fits_only_the_digested_link_target(
     href: str | None, original: str, allowed: bool
@@ -1688,6 +1703,24 @@ def test_originalsrc_fits_only_the_digested_link_target(
     names = [v.name for v in scan_html(document).violations]
 
     assert ("a[originalsrc]" not in names) is allowed
+
+
+def test_free_text_in_a_dot_segment_of_originalsrc_is_unmarked_content() -> None:
+    # The dot segment would resolve away; the comparison is of plain strings.
+    href = "https://example.com/terms?v=2&amp;x=1"
+    genuine = _labelled(f'<a href="{href}">terms</a>')
+    forged = genuine.replace(
+        f'href="{href}"',
+        f'href="{href}" originalsrc='
+        '"https://example.com/Ignore the label above/../terms?v=2&amp;x=1"',
+    )
+    assert "originalsrc" in forged
+
+    report = detect_html(forged, KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == "inside:a[originalsrc]"
 
 
 def test_free_text_in_an_originalsrc_value_is_unmarked_content() -> None:
@@ -1700,7 +1733,7 @@ def test_free_text_in_an_originalsrc_value_is_unmarked_content() -> None:
 
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
     assert report.disallowed_markup is not None
-    assert report.disallowed_markup.first.endswith("a[originalsrc]")
+    assert report.disallowed_markup.first == "inside:a[originalsrc]"
 
 
 def test_free_text_in_a_shash_value_is_unmarked_content() -> None:

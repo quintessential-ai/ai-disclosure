@@ -233,11 +233,13 @@ not fit.
 | `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with exactly one, holding such a label, and only when every parameter name is ASCII; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. Declarations in the document, `charset` and `content` alike, that name different encodings are a violation, `#conflicting-charset`. A `charset` or `content` value written with a character reference (any `&` in the markup as written) is a violation. |
 
 `originalsrc` and `shash` on `a` are ignored while their values fit what Safe
-Links writes. `originalsrc` fits only when it equals the link's digested
-target: the value is normalised and serialised as an `href` is for
-`text-links/2`, then compared with the `href` so read, which is the unwrapped
-target when the `href` is a Safe Links wrapper. An `originalsrc` on an `a`
-without `href` does not fit. `shash` is 1–512 characters of `A`–`Z`, `a`–`z`,
+Links writes. `originalsrc` fits only when, trimmed of C0 controls and
+spaces and stripped of tabs and newlines as WHATWG URL parsing does, it is
+exactly the `href` so preprocessed, or, when that `href` is a strictly valid
+Safe Links wrapper, exactly its `url` target so preprocessed. The comparison
+is of plain strings: no percent-decoding or percent-encoding, no case folding,
+no dot-segment resolution, and `originalsrc` itself is never unwrapped. An
+`originalsrc` on an `a` without `href` does not fit. `shash` is 1–512 characters of `A`–`Z`, `a`–`z`,
 `0`–`9`, `+`, `/`, `=`, `_` and `-`. An ignored value is not part of the digest
 and never a violation. One that does not fit is a violation, `a[originalsrc]`
 or `a[shash]`. The signature does not cover the `shash` value, so a `shash`
@@ -884,10 +886,11 @@ mismatch.
   example, other vendors' URL protection) change link targets on delivery.
   The digest then no longer matches, and the content is reported as changed
   after signing.
-- A Microsoft Defender Safe Links URL contributes only its `url` target to
+- A Microsoft Defender Safe Links `href` contributes only its `url` target to
   the digest. Its other query parameters (Outlook writes `data`, `sdata` and
-  `reserved`) are not covered, whether the URL is an `href` or an
-  `originalsrc`, so text placed there is not vouched for.
+  `reserved`) are not covered, so text placed there is not vouched for. An
+  `originalsrc` must match the target exactly and is never unwrapped, so this
+  applies to `href` only.
 - The digest covers text, link and image targets, link titles and image
   descriptions, not presentation. Allowlisted markup inside the container
   can still be changed without changing the digest: emphasis, headings,
