@@ -308,8 +308,10 @@ while it builds the tree, so a walk of the tree never sees them. Each of these
 is a violation where it occurs:
 
 - a doctype that is not the first token of the document (leading ASCII
-  whitespace aside), or that the tokenizer marks incorrect (anything after its
-  name or identifiers): `!doctype`;
+  whitespace aside), that the tokenizer marks incorrect, or on which the
+  tokenizer raised any parse error while reading it, such as text after its
+  name or identifiers, or identifiers run together: `!doctype`. The tree
+  builder's notices about a legacy doctype are not such errors;
 - an end tag carrying any attribute, bare words included:
   `</name>[attributes]`;
 - a start tag the tree builder ignores, building no element from it (a

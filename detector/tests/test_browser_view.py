@@ -17,6 +17,7 @@ from helpers import GOLDEN_KID, golden_jwks, golden_public_key, golden_token
 from webencodings.labels import LABELS as WHATWG_LABELS
 
 from ai_disclosure_verify import MARKER_ATTR, Verdict, cli
+from ai_disclosure_verify import canonical as canonical_module
 from ai_disclosure_verify import detect as detect_module
 from ai_disclosure_verify.canonical import (
     CANONICALISATION,
@@ -2024,6 +2025,64 @@ def test_prose_in_tokens_the_parser_drops_is_unmarked_content(
     assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
     assert report.disallowed_markup is not None
     assert report.disallowed_markup.first == violation
+
+
+_XHTML_T = (
+    '"-//W3C//DTD XHTML 1.0 Transitional//EN" '
+    '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"'
+)
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        f'<!DOCTYPE html SYSTEM "about:legacy-compat" {_WORDS}>',
+        f"<!DOCTYPE html PUBLIC {_XHTML_T} {_WORDS}>",
+        f'<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" {_WORDS}>',
+        f"<!DOCTYPE html {_WORDS}>",
+        # A tokenizer error without the bogus state: no space between the ids.
+        (
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN"'
+            '"http://www.w3.org/TR/html4/strict.dtd">'
+        ),
+    ],
+    ids=[
+        "after-legacy-compat",
+        "after-xhtml-pair",
+        "after-public-id",
+        "after-name",
+        "ids-run-together",
+    ],
+)
+def test_prose_the_tokenizer_skips_in_a_doctype_is_unmarked_content(
+    doctype: str,
+) -> None:
+    report = detect_html(doctype + _labelled(_SIGNED_LINK), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED_WITH_UNMARKED_CONTENT
+    assert report.disallowed_markup is not None
+    assert report.disallowed_markup.first == "outside:!doctype"
+
+
+def _doctype(public: str | None, system: str | None) -> str:
+    if public is None:
+        return (
+            "<!DOCTYPE html>"
+            if system is None
+            else f'<!DOCTYPE html SYSTEM "{system}">'
+        )
+    tail = f' "{system}"' if system is not None else ""
+    return f'<!DOCTYPE html PUBLIC "{public}"{tail}>'
+
+
+@pytest.mark.parametrize("ids", sorted(canonical_module._DOCTYPE_IDS, key=str), ids=str)
+def test_every_listed_doctype_still_verifies(
+    ids: tuple[str | None, str | None],
+) -> None:
+    report = detect_html(_doctype(*ids) + _labelled(_SIGNED_LINK), KEYS)
+
+    assert report.verdict is Verdict.VERIFIED
+    assert report.disallowed_markup is None
 
 
 @pytest.mark.parametrize(

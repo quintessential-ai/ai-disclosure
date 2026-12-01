@@ -366,21 +366,33 @@ class _Tokenizer(HTMLTokenizer):
         finished = None
         self._seen_token = False
         self._duplicated: Any = None
+        # A doctype the tokenizer raised a parse error on while reading it:
+        # html5lib leaves ``correct`` set for junk after its identifiers.
+        self._errored_doctype: Any = None
         while self.state():
             token = self.currentToken
             if token is not None and token is not finished:
                 tree.charge(_building_length(token))
             # Taken whole: popping a list from the front is linear per pop, so
             # a run of invalid code points made the parse quadratic.
+            reading_doctype = (
+                token is not None
+                and token is not finished
+                and token.get("type") == _DOCTYPE_TOKEN
+            )
             if self.stream.errors:
                 errors = self.stream.errors[:]
                 self.stream.errors.clear()
+                if reading_doctype:
+                    self._errored_doctype = token
                 for error in errors:
                     yield {"type": _PARSE_ERROR, "data": error}
             while self.tokenQueue:
                 queued = self.tokenQueue.popleft()
                 if queued is token:
                     finished = token
+                elif reading_doctype and queued["type"] == _PARSE_ERROR:
+                    self._errored_doctype = token
                 anchor = self._note_discards(queued, tree)
                 before = _tree_state(tree)
                 yield queued
@@ -405,7 +417,11 @@ class _Tokenizer(HTMLTokenizer):
         if kind == _DOCTYPE_TOKEN:
             # Only a correct doctype as the first token is kept and checked;
             # html5lib drops a later one, and the bogus part of an incorrect one.
-            if self._seen_token or not token.get("correct", False):
+            if (
+                self._seen_token
+                or not token.get("correct", False)
+                or token is self._errored_doctype
+            ):
                 tree.discard("!doctype", anchor)
         elif kind == _END_TAG_TOKEN:
             if token["data"]:
@@ -418,6 +434,11 @@ class _Tokenizer(HTMLTokenizer):
         if kind not in (_SPACE_TOKEN, _PARSE_ERROR):
             self._seen_token = True
         return anchor
+
+    def bogusDoctypeState(self) -> bool:
+        # html5lib skips to the doctype's end here, dropping what it skips.
+        self._errored_doctype = self.currentToken
+        return super().bogusDoctypeState()
 
     def emitCurrentToken(self) -> None:
         # html5lib keeps the first of two attributes with one name and drops
