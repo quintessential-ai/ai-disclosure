@@ -46,6 +46,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from xml.etree.ElementTree import Element
 
+    # html5lib ships no type stubs here: a token is a plain dict.
+    _Token = dict[str, Any]
+
 # The canonicalisation the issuer signs messages under. A detector also
 # accepts text-links/1, which keeps each URL as written; text-links/2 writes
 # each http and https URL in its WHATWG serialisation (``serialise_url``).
@@ -113,7 +116,7 @@ ELEMENT_ATTRIBUTES: dict[str, frozenset[str]] = {
     # A charset declaration only: Exchange adds one to every HTML body.
     "meta": frozenset({"charset", "http-equiv", "content"}),
 }
-# Outlook's Safe Links attributes: dropped, never a violation.
+# Outlook's Safe Links attributes: dropped while they fit ``ignored_value_fits``.
 IGNORED_ATTRIBUTES: dict[str, frozenset[str]] = {
     "a": frozenset({"originalsrc", "shash"}),
 }
@@ -128,7 +131,13 @@ _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
 # re.ASCII keeps IGNORECASE from folding non-ASCII letters (U+017F, U+212A).
 _COUNT = re.compile(r"[0-9]{1,5}", re.ASCII)
 VALUE_GRAMMARS: dict[str, re.Pattern[str]] = {
-    "lang": re.compile(r"(?:[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)?", re.ASCII),
+    # A primary language, an optional script and an optional region; no
+    # variants or extensions, which could spell hyphenated words. ``x-none``
+    # is what Word writes for "no language".
+    "lang": re.compile(
+        r"(?:[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?|x-none)?",
+        re.ASCII | re.IGNORECASE,
+    ),
     "border": _COUNT,
     "cellpadding": _COUNT,
     "cellspacing": _COUNT,
@@ -142,8 +151,58 @@ VALUE_GRAMMARS: dict[str, re.Pattern[str]] = {
 }
 MAX_LANG_LENGTH = 64
 # An ignored attribute stays out of the digest only while its value fits:
-# Safe Links writes a URL and a base64 or base64url hash, never free text.
-_SHASH = re.compile(r"[A-Za-z0-9+/=_-]{1,512}", re.ASCII)
+# Safe Links writes a URL and a standard base64 hash, never free text.
+_SHASH = re.compile(r"(?=.{1,88}\Z)[A-Za-z0-9+/]+={0,2}", re.ASCII | re.DOTALL)
+
+# The doctypes a sender may write, as (public identifier, system identifier),
+# None for an absent one. Every other identifier would be free text outside
+# the digest.
+_DOCTYPE_IDS: frozenset[tuple[str | None, str | None]] = frozenset(
+    {
+        (None, None),
+        (None, "about:legacy-compat"),
+        *(
+            pair
+            for public, system in (
+                ("-//W3C//DTD HTML 4.01//EN", "http://www.w3.org/TR/html4/strict.dtd"),
+                (
+                    "-//W3C//DTD HTML 4.01 Transitional//EN",
+                    "http://www.w3.org/TR/html4/loose.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.01 Frameset//EN",
+                    "http://www.w3.org/TR/html4/frameset.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.0//EN",
+                    "http://www.w3.org/TR/REC-html40/strict.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.0 Transitional//EN",
+                    "http://www.w3.org/TR/REC-html40/loose.dtd",
+                ),
+                (
+                    "-//W3C//DTD HTML 4.0 Frameset//EN",
+                    "http://www.w3.org/TR/REC-html40/frameset.dtd",
+                ),
+                (
+                    "-//W3C//DTD XHTML 1.0 Strict//EN",
+                    "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd",
+                ),
+                (
+                    "-//W3C//DTD XHTML 1.0 Transitional//EN",
+                    "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd",
+                ),
+                (
+                    "-//W3C//DTD XHTML 1.0 Frameset//EN",
+                    "http://www.w3.org/TR/xhtml1/DTD/xhtml1-frameset.dtd",
+                ),
+            )
+            # Exchange writes the public identifier alone.
+            for pair in ((public, system), (public, None))
+        ),
+    }
+)
 
 # Elements whose content a browser never renders as text. Matched by local
 # name in any namespace. Each is also a violation; this only decides what
@@ -199,9 +258,36 @@ class _TreeBuilder(_EtreeBuilder):
     def reset(self) -> None:
         super().reset()
         self.fostered: list[Element] = []
+        # Tokens the parser drops, each with the element open when it came
+        # (None before the root exists), so the walk can place the violation.
+        self.discarded: list[tuple[Element | None, str]] = []
+        # The start tag being processed, and whether an element was built
+        # from it; one that builds nothing was ignored.
+        self.pending: Any = None
+        self.pending_used = False
         self.inserted = 0
         self.copied = 0
         self.scans = 0
+
+    def current_anchor(self) -> Element | None:
+        """The element a token arriving now would be placed in, or None before the root."""
+        return self.openElements[-1]._element if self.openElements else None
+
+    def discard(self, name: str, anchor: Element | None) -> None:
+        """Record a violation ``name`` for a token the parser drops."""
+        self.discarded.append((anchor, name))
+
+    def _use(self, token: Any) -> None:
+        if token is self.pending:
+            self.pending_used = True
+
+    def insertRoot(self, token: Any) -> None:
+        self._use(token)
+        super().insertRoot(token)
+
+    def createElement(self, token: Any) -> Any:
+        self._use(token)
+        return super().createElement(token)
 
     def charge(self, copied: int) -> None:
         """Count ``copied`` characters of string building against ``max_copied``."""
@@ -212,10 +298,12 @@ class _TreeBuilder(_EtreeBuilder):
 
     def insertElementNormal(self, token: Any) -> Any:
         self._check_depth()
+        self._use(token)
         return super().insertElementNormal(token)
 
     def insertElementTable(self, token: Any) -> Any:
         self._check_depth()
+        self._use(token)
         return super().insertElementTable(token)
 
     def insertText(self, data: str, parent: Any = None) -> None:
@@ -276,22 +364,102 @@ class _Tokenizer(HTMLTokenizer):
         parser: Any = self.parser
         tree = parser.tree
         finished = None
+        self._seen_token = False
+        self._duplicated: Any = None
+        # A doctype the tokenizer raised a parse error on while reading it:
+        # html5lib leaves ``correct`` set for junk after its identifiers.
+        self._errored_doctype: Any = None
         while self.state():
             token = self.currentToken
             if token is not None and token is not finished:
                 tree.charge(_building_length(token))
             # Taken whole: popping a list from the front is linear per pop, so
             # a run of invalid code points made the parse quadratic.
+            reading_doctype = (
+                token is not None
+                and token is not finished
+                and token.get("type") == _DOCTYPE_TOKEN
+            )
             if self.stream.errors:
                 errors = self.stream.errors[:]
                 self.stream.errors.clear()
+                if reading_doctype:
+                    self._errored_doctype = token
                 for error in errors:
                     yield {"type": _PARSE_ERROR, "data": error}
             while self.tokenQueue:
                 queued = self.tokenQueue.popleft()
                 if queued is token:
                     finished = token
+                elif reading_doctype and queued["type"] == _PARSE_ERROR:
+                    self._errored_doctype = token
+                anchor = self._note_discards(queued, tree)
+                before = _tree_state(tree)
                 yield queued
+                # Resumed once the tree builder has processed ``queued``.
+                if queued is tree.pending:
+                    if not tree.pending_used and _start_tag_dropped(queued, tree):
+                        tree.discard(f"<{queued['name']}>[ignored]", anchor)
+                    tree.pending = None
+                elif (
+                    queued["type"] == _END_TAG_TOKEN
+                    and not queued["data"]
+                    and queued["name"] not in _NAMED_ELEMENTS
+                    and _tree_state(tree) == before
+                ):
+                    # Ignored: it closed nothing and inserted nothing.
+                    tree.discard(f"</{queued['name']}>", anchor)
+        # At the end of input html5lib drops a tag still open, unread.
+        token = self.currentToken
+        if (
+            token is not None
+            and token is not finished
+            and token.get("type") in (_START_TAG_TOKEN, _END_TAG_TOKEN)
+        ):
+            slash = "/" if token["type"] == _END_TAG_TOKEN else ""
+            name = str(token.get("name") or "").translate(_ASCII_LOWER)
+            tree.discard(f"<{slash}{name}>[truncated]", tree.current_anchor())
+
+    def _note_discards(self, token: _Token, tree: Any) -> Element | None:
+        """Record what the parser will drop of ``token``; the element it arrives in."""
+        anchor = tree.current_anchor()
+        kind = token["type"]
+        if kind == _DOCTYPE_TOKEN:
+            # Only a correct doctype as the first token is kept and checked;
+            # html5lib drops a later one, and the bogus part of an incorrect one.
+            if (
+                self._seen_token
+                or not token.get("correct", False)
+                or token is self._errored_doctype
+            ):
+                tree.discard("!doctype", anchor)
+        elif kind == _END_TAG_TOKEN:
+            if token["data"]:
+                tree.discard(f"</{token['name']}>[attributes]", anchor)
+        elif kind == _START_TAG_TOKEN:
+            if token is self._duplicated:
+                tree.discard(f"<{token['name']}>[duplicate-attribute]", anchor)
+            tree.pending = token
+            tree.pending_used = False
+        if kind not in (_SPACE_TOKEN, _PARSE_ERROR):
+            self._seen_token = True
+        return anchor
+
+    def bogusDoctypeState(self) -> bool:
+        # html5lib skips to the doctype's end here, dropping what it skips.
+        self._errored_doctype = self.currentToken
+        return super().bogusDoctypeState()
+
+    def emitCurrentToken(self) -> None:
+        # html5lib keeps the first of two attributes with one name and drops
+        # the other's value unread.
+        token = self.currentToken
+        if token is not None and token["type"] == _START_TAG_TOKEN:
+            data: Any = token["data"]
+            names = [name for name, _ in data]
+            if len(set(names)) != len(names):
+                self._duplicated = token
+        super().emitCurrentToken()
 
     def beforeAttributeNameState(self) -> bool:
         result = super().beforeAttributeNameState()
@@ -314,6 +482,36 @@ class _Tokenizer(HTMLTokenizer):
 _PARSE_ERROR = tokenTypes["ParseError"]
 _COMMENT_TOKEN = tokenTypes["Comment"]
 _DOCTYPE_TOKEN = tokenTypes["Doctype"]
+_START_TAG_TOKEN = tokenTypes["StartTag"]
+_END_TAG_TOKEN = tokenTypes["EndTag"]
+_SPACE_TOKEN = tokenTypes["SpaceCharacters"]
+# Tag names a dropped tag may carry: they hold no text of their own.
+_NAMED_ELEMENTS = ALLOWED_ELEMENTS | SCAFFOLDING | HEAD_ELEMENTS
+
+
+def _start_tag_dropped(token: _Token, tree: Any) -> bool:
+    """True when a start tag the builder built nothing from carries a name or value it dropped.
+
+    html5lib builds no element from an ``html`` or ``body`` tag after the
+    first; it copies each attribute the element lacks onto it and drops the
+    others' values.
+    """
+    name = token["name"]
+    attributes = token["data"]
+    if not isinstance(attributes, dict):
+        return True
+    if name in ("html", "body"):
+        target = next((e for e in tree.openElements if e.name == name), None)
+        if target is not None:
+            kept = target._element.attrib
+            return any(kept.get(key) != value for key, value in attributes.items())
+    return bool(attributes) or name not in _NAMED_ELEMENTS
+
+
+def _tree_state(tree: Any) -> tuple[int, int, int]:
+    """The open-element stack and the insertion count: unchanged by a token the builder ignored."""
+    top = id(tree.openElements[-1]) if tree.openElements else 0
+    return len(tree.openElements), top, tree.inserted
 
 
 def _building_length(token: Mapping[str, Any]) -> int:
@@ -336,9 +534,17 @@ class _Parser(html5lib.HTMLParser):
         super().reset()
 
 
+@dataclass(frozen=True)
+class _ParseNotes:
+    """What the parser recorded beside the tree: foster parenting and dropped tokens."""
+
+    fostered: list[Element]
+    discarded: list[tuple[Element | None, str]]
+
+
 def _parse_document(
     document: str, builder: type[_TreeBuilder]
-) -> tuple[Element, list[Element]]:
+) -> tuple[Element, _ParseNotes]:
     """Parse ``document`` within the caps.
 
     Raises:
@@ -363,7 +569,7 @@ def _parse_document(
         # html5lib asserts on some inputs; any failure reads as unparseable.
         msg = f"the HTML parser failed: {type(exc).__name__}"
         raise UnparseableHtmlError(msg) from exc
-    return root, parser.tree.fostered
+    return root, _ParseNotes(parser.tree.fostered, parser.tree.discarded)
 
 
 def attribute_allowed(tag: str, name: str, value: str) -> bool:
@@ -372,7 +578,7 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
         return False
     schemes = URL_SCHEMES.get((tag, name))
     if schemes is not None:
-        return _scheme_allowed(value, schemes)
+        return _scheme_allowed(value, schemes) and not _has_dot_segment(value)
     if tag == "meta" and name == "http-equiv":
         return _ascii_folded(value) == "content-type"
     # A browser decodes a body that declares another charset differently from
@@ -391,13 +597,25 @@ def attribute_allowed(tag: str, name: str, value: str) -> bool:
 
 
 def _content_allowed(value: str) -> bool:
-    """A meta ``content`` with ASCII parameter names and no charset but UTF-8."""
-    if not all(segment.partition("=")[0].isascii() for segment in value.split(";")):
+    """A meta ``content`` that is ``text/html``, optionally with a UTF-8 charset.
+
+    Nothing else fits: an allowed meta is scaffolding outside the digest, so
+    any other parameter, type or trailing text would be unsigned free text.
+    """
+    match = _META_CONTENT.fullmatch(_ascii_folded(value))
+    if match is None:
         return False
-    declared = content_charsets(value)
-    return not declared or (
-        len(declared) == 1 and label_encoding(declared[0]) == "utf-8"
-    )
+    label = next((group for group in match.groups() if group is not None), None)
+    return label is None or label in _UTF8_LABELS
+
+
+# The only meta ``content`` forms allowed, after ASCII trimming and folding:
+# ``text/html``, optionally ``;``, ASCII whitespace and one charset label,
+# bare or quoted.
+_META_CONTENT = re.compile(
+    r"""text/html(?:;[\t\n\f\r ]*charset=(?:"([a-z0-9_.:-]+)"|'([a-z0-9_.:-]+)'|([a-z0-9_.:-]+)))?""",
+    re.ASCII,
+)
 
 
 def content_charsets(value: str) -> list[str]:
@@ -469,11 +687,57 @@ def label_encoding(label: str) -> Literal["utf-8", "windows-1252"] | None:
     return None
 
 
-def ignored_value_fits(name: str, value: str) -> bool:
-    """True when an ignored Safe Links attribute holds what Safe Links writes."""
+def ignored_value_fits(name: str, value: str, attributes: Mapping[str, str]) -> bool:
+    """True when an ignored Safe Links attribute on an ``a`` holds what Safe Links writes.
+
+    ``originalsrc`` fits only when, after WHATWG preprocessing, it is exactly
+    the link's target: the preprocessed ``href``, or the preprocessed target a
+    strictly valid Safe Links ``href`` wraps. The comparison is of plain
+    strings, and ``originalsrc`` is never unwrapped: any lossy step (dot
+    segments, case folding, a wrapper's other parameters) could hide text the
+    digest does not cover. ``shash`` fits only as standard base64 of at most
+    88 characters, on an ``a`` whose ``originalsrc`` fits.
+    """
+    href = attributes.get("href")
     if name == "originalsrc":
-        return _scheme_allowed(value, URL_SCHEMES[("a", "href")])
-    return _SHASH.fullmatch(value) is not None
+        return href is not None and _preprocess_url(value) == _link_target(href)
+    original = attributes.get("originalsrc")
+    return (
+        _SHASH.fullmatch(value) is not None
+        and original is not None
+        and ignored_value_fits("originalsrc", original, attributes)
+    )
+
+
+def _has_dot_segment(value: str) -> bool:
+    """True when an http(s) URL, or the Safe Links target it wraps, has a ``.`` or ``..`` path segment.
+
+    Serialisation resolves those segments, so text in a segment they remove
+    would not reach the digest.
+    """
+    url = _preprocess_url(value)
+    target = _safelinks_target(url)
+    return any(
+        segment.translate(_ASCII_LOWER) in _SINGLE_DOT | _DOUBLE_DOT
+        for candidate in (url, None if target is None else _preprocess_url(target))
+        if candidate is not None
+        for segment in _http_path(candidate).replace("\\", "/").split("/")
+    )
+
+
+def _http_path(url: str) -> str:
+    """The path of an http(s) URL as written, else the empty string."""
+    match = _SPECIAL_AUTHORITY.match(url)
+    if match is None or match.group(1).translate(_ASCII_LOWER) not in _DEFAULT_PORTS:
+        return ""
+    return re.split(r"[?#]", match.group(3), maxsplit=1)[0]
+
+
+def _link_target(href: str) -> str:
+    """The preprocessed ``href``, or the preprocessed target of a Safe Links ``href``."""
+    url = _preprocess_url(href)
+    target = _safelinks_target(url)
+    return url if target is None else _preprocess_url(target)
 
 
 def _scheme_allowed(value: str, schemes: frozenset[str]) -> bool:
@@ -817,8 +1081,8 @@ def scan_html(document: str, encoding: str | None = None) -> DocumentScan:
             ``MAX_NESTED_CONTAINERS``), or the parser or the walk failed on it.
 
     """
-    root, fostered = _parse_document(document, _TreeBuilder)
-    scan = _scan(root, fostered, encoding)
+    root, notes = _parse_document(document, _TreeBuilder)
+    scan = _scan(root, notes, encoding)
     # The parser decodes a character reference the prescan reads as written,
     # and past the prescan's 1024 bytes a browser may still act on a meta.
     # Read without a parser, as the prescan reads tags: a meta it skips, in
@@ -831,9 +1095,9 @@ def scan_html(document: str, encoding: str | None = None) -> DocumentScan:
 
 
 def _scan(
-    root: Element, fostered: list[Element], encoding: str | None = None
+    root: Element, notes: _ParseNotes, encoding: str | None = None
 ) -> DocumentScan:
-    walker = _Walker(fostered, encoding)
+    walker = _Walker(notes, encoding)
     try:
         walker.walk(root)
     except UnparseableHtmlError:
@@ -900,6 +1164,13 @@ def _safelinks_target(url: str) -> str | None:
     return None
 
 
+def _doctype_allowed(element: Element) -> bool:
+    """True for a doctype named ``html`` with identifiers from ``_DOCTYPE_IDS``."""
+    name = (element.text or "").translate(_ASCII_LOWER)
+    ids = (element.get("publicId") or None, element.get("systemId") or None)
+    return name == "html" and ids in _DOCTYPE_IDS
+
+
 def _token_mid(value: str) -> str | None:
     """The ``mid`` claim of ``value`` read as a compact JWS, unverified; else None."""
     try:
@@ -927,7 +1198,7 @@ class _Context:
 class _Walker:
     """Pre-order walk of a parsed document: items, regions, markers and violations."""
 
-    def __init__(self, fostered: list[Element], encoding: str | None = None) -> None:
+    def __init__(self, notes: _ParseNotes, encoding: str | None = None) -> None:
         self.regions: dict[str, ContentRegion] = {}
         self.markers: list[BodyMarker] = []
         self.items: list[tuple[str, str]] = []
@@ -936,8 +1207,17 @@ class _Walker:
         self.content_items: dict[str | None, int] = {}
         self.hidden_blocks: list[int] = []
         self._fostered: dict[int, int] = {}
-        for anchor in fostered:
+        for anchor in notes.fostered:
             self._fostered[id(anchor)] = self._fostered.get(id(anchor), 0) + 1
+        # Dropped tokens by the element they arrived in; those before the
+        # root are outside everything.
+        self._document_discards: list[str] = []
+        self._discarded: dict[int, list[str]] = {}
+        for element, name in notes.discarded:
+            if element is None:
+                self._document_discards.append(name)
+            else:
+                self._discarded.setdefault(id(element), []).append(name)
         self._open: list[tuple[ContentRegion, Element]] = []
         self._blockquotes: list[Element] = []
         self._seen_content = False
@@ -947,6 +1227,8 @@ class _Walker:
     def walk(self, root: Element) -> None:
         """Walk ``root``; iterative, so a deeply nested message cannot exhaust the stack."""
         stack: list[tuple[str, Element, _Context]] = [("node", root, _Context())]
+        for name in self._document_discards:
+            self._violation(name)
         while stack:
             step, element, context = stack.pop()
             if step == "tail":
@@ -956,8 +1238,16 @@ class _Walker:
                 self._leave(element)
             elif element.tag is _COMMENT:
                 self._violation("#comment")
-            elif isinstance(element.tag, str) and element.tag != _DOCTYPE:
+            elif element.tag == _DOCTYPE:
+                if not _doctype_allowed(element):
+                    self._violation("!doctype")
+            elif isinstance(element.tag, str):
                 self._visit(element, context, stack)
+        # An element the parser later removed (a body a frameset replaced)
+        # is not visited; its dropped tokens are still violations.
+        for names in self._discarded.values():
+            for name in names:
+                self._violation(name)
         if self._fostered:
             # Every anchor is in the tree, so the walk visits it; an unvisited
             # one means the tree is not what the parser was assumed to build.
@@ -985,6 +1275,8 @@ class _Walker:
             self.elements[outermost] = self.elements.get(outermost, 0) + 1
         for _ in range(self._fostered.pop(id(element), 0)):
             self._violation("#foster-parented")
+        for name in self._discarded.pop(id(element), ()):
+            self._violation(name)
         if html_element and context.rendered:
             self._emit_attributes(element, local)
         stack.append(("leave", element, context))
@@ -1043,7 +1335,7 @@ class _Walker:
             if name == CONTENT_ATTR:
                 continue
             if name in ignored:
-                if not ignored_value_fits(name, value):
+                if not ignored_value_fits(name, value, attributes):
                     self._violation(f"{local}[{name}]")
                 continue
             if container or not attribute_allowed(local, name, value):

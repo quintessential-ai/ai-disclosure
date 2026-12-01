@@ -224,19 +224,28 @@ not fit.
 
 | Element | Attributes |
 | --- | --- |
-| any | `lang`, empty or `[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*`, at most 64 characters |
+| any | `lang`, empty, `x-none` (Word writes it), or a primary language of 2–3 ASCII letters, optionally followed by `-` and a script of 4 ASCII letters, then optionally by `-` and a region of 2 ASCII letters or 3 ASCII digits; ASCII case-insensitive. No variants or extensions: they could spell hyphenated words |
 | `html`, `body` | `dir`, only with the value `ltr` (ASCII case-insensitive). Nowhere else: on a `span`, `dir` isolates digit groups and shows them in reverse order ("2000 3000" as "3000 2000") without adding a character |
 | `a` | `href`, `title` |
 | `img` | `src`, `alt` (no size: a zero size hides a signed image) |
 | `table` | `border`, `cellpadding`, `cellspacing`, each 1–5 ASCII digits; `width`, 1–5 ASCII digits, optionally `.` and 1–5 more, then optionally `%` or `px` (ASCII case-insensitive) |
 | `td`, `th` | `colspan`, `rowspan`, each 1–5 ASCII digits; `width` as on `table`; `align`, one of `left`, `center`, `right`, `justify`, `char`; `valign`, one of `top`, `middle`, `bottom`, `baseline`. `align` and `valign` are ASCII case-insensitive |
-| `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only without a `charset` parameter or with exactly one, holding such a label, and only when every parameter name is ASCII; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. Declarations in the document, `charset` and `content` alike, that name different encodings are a violation, `#conflicting-charset`. A `charset` or `content` value written with a character reference (any `&` in the markup as written) is a violation. |
+| `meta` | `charset` only with a label the WHATWG Encoding Standard maps to UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`, `unicode11utf8`, `unicode20utf8`, `x-unicode20utf8`); `content` only as `text/html`, optionally followed by `;`, optional ASCII whitespace, `charset=` and such a label, bare or in double or single quotes, and nothing else: no other parameter, MIME type or trailing text, since an allowed `meta` is outside the digest; `http-equiv` only with the value `content-type`. Each value ASCII case-insensitive, trimmed. A body declaring another charset reads differently in a browser from what the digest covers. Declarations in the document, `charset` and `content` alike, that name different encodings are a violation, `#conflicting-charset`. A `charset` or `content` value written with a character reference (any `&` in the markup as written) is a violation. |
 
 `originalsrc` and `shash` on `a` are ignored while their values fit what Safe
-Links writes: `originalsrc` passes the same check as `href`, and `shash` is 1–512
-characters of `A`–`Z`, `a`–`z`, `0`–`9`, `+`, `/`, `=`, `_` and `-`. An ignored
-value is not part of the digest and never a violation. One that does not fit
-is a violation, `a[originalsrc]` or `a[shash]`.
+Links writes. `originalsrc` fits only when, trimmed of C0 controls and
+spaces and stripped of tabs and newlines as WHATWG URL parsing does, it is
+exactly the `href` so preprocessed, or, when that `href` is a strictly valid
+Safe Links wrapper, exactly its `url` target so preprocessed. The comparison
+is of plain strings: no percent-decoding or percent-encoding, no case folding,
+no dot-segment resolution, and `originalsrc` itself is never unwrapped. An
+`originalsrc` on an `a` without `href` does not fit. `shash` fits only on an
+`a` whose `originalsrc` fits, as 1–88 characters of standard base64: `A`–`Z`,
+`a`–`z`, `0`–`9`, `+` and `/`, then at most two `=`. An ignored value is not
+part of the digest and never a violation. One that does not fit is a
+violation, `a[originalsrc]` or `a[shash]`. A `shash` that fits can still spell
+up to 88 characters of run-together words; it is not signed and not vouched
+for.
 
 **Reading the bytes.** A bare HTML file, or an email's HTML part after its
 transfer encoding is undone, is decoded once, by the first of: a byte order
@@ -277,6 +286,54 @@ letters, digits, `+`, `-` or `.`. It is compared ASCII case-insensitively.
 bytes). A URL without a scheme (empty, relative, `//host`) is a
 violation. When the URL is a strictly valid Safe Links URL, the target it
 carries must pass the same check.
+
+**Dot segments.** An `http` or `https` URL in `href` or `src`, or the target
+of a strictly valid Safe Links URL there, whose path as written (after the
+same preprocessing) has a `.` or `..` segment, `%2e` forms included in any
+case, is a violation `a[href]` or `img[src]`. Serialisation removes such a
+segment, and any text in the segment before it, so that text would not reach
+the digest. Host case, a default port and percent-encoding, which
+serialisation also changes, stay allowed: they remove no text.
+
+**Doctype.** A doctype fits only when its name is `html` (ASCII
+case-insensitive) and its identifiers are absent, `about:legacy-compat` as the
+system identifier alone, or one of the W3C public identifiers for HTML 4.0 and
+4.01 (Strict, Transitional, Frameset) and XHTML 1.0 (Strict, Transitional,
+Frameset), alone or with that DTD's standard system identifier. Identifiers
+are matched exactly. Any other doctype is a violation, `!doctype`: its name
+and identifiers are outside the digest.
+
+**Tokens the parser discards.** The HTML parser drops some tokens before or
+while it builds the tree, so a walk of the tree never sees them. Each of these
+is a violation where it occurs:
+
+- a doctype that is not the first token of the document (leading ASCII
+  whitespace aside), that the tokenizer marks incorrect, or on which the
+  tokenizer raised any parse error while reading it, such as text after its
+  name or identifiers, or identifiers run together: `!doctype`. The tree
+  builder's notices about a legacy doctype are not such errors;
+- an end tag carrying any attribute, bare words included:
+  `</name>[attributes]`;
+- a start tag the tree builder ignores, building no element from it (a
+  `frameset` after content, `head` inside `body`, a table cell outside a
+  table), when it carries an attribute or its name is not an allowed element,
+  `html`, `head`, `body`, `title` or `meta`: `<name>[ignored]`. A later
+  `html` or `body` tag, whose attributes the parser copies onto the existing
+  element, counts as ignored only when one of its values is dropped because
+  the element already has that attribute;
+- an end tag the tree builder ignores, closing and inserting nothing, whose
+  name is not one of those: `</name>`.
+- a start tag repeating an attribute name (ASCII case-insensitive), with
+  equal values or not: the parser keeps the first value and drops the rest
+  unread, `<name>[duplicate-attribute]`.
+- a start or end tag the input ends inside, before its `>`: the parser drops
+  it whole, `<name>[truncated]` or `</name>[truncated]` (`<>[truncated]` with
+  no name yet). A comment or doctype the input ends inside is already
+  `#comment` or `!doctype`.
+
+A stray end tag of an allowed element, such as `</span>` with no `span` open,
+carries no text and is not a violation. Other parse errors, such as a missing
+doctype or misnested tags, are not violations: real mail produces them.
 
 **Our own structure**, exactly:
 
@@ -879,6 +936,11 @@ mismatch.
   example, other vendors' URL protection) change link targets on delivery.
   The digest then no longer matches, and the content is reported as changed
   after signing.
+- A Microsoft Defender Safe Links `href` contributes only its `url` target to
+  the digest. Its other query parameters (Outlook writes `data`, `sdata` and
+  `reserved`) are not covered, so text placed there is not vouched for. An
+  `originalsrc` must match the target exactly and is never unwrapped, so this
+  applies to `href` only.
 - The digest covers text, link and image targets, link titles and image
   descriptions, not presentation. Allowlisted markup inside the container
   can still be changed without changing the digest: emphasis, headings,
