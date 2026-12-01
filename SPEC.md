@@ -884,6 +884,10 @@ mismatch.
   example, other vendors' URL protection) change link targets on delivery.
   The digest then no longer matches, and the content is reported as changed
   after signing.
+- A Microsoft Defender Safe Links URL contributes only its `url` target to
+  the digest. Its other query parameters (Outlook writes `data`, `sdata` and
+  `reserved`) are not covered, whether the URL is an `href` or an
+  `originalsrc`, so text placed there is not vouched for.
 - The digest covers text, link and image targets, link titles and image
   descriptions, not presentation. Allowlisted markup inside the container
   can still be changed without changing the digest: emphasis, headings,
