@@ -71,6 +71,14 @@
       "kid": "VrGXiQN-Sj5Rld03e65cNSIhlaWxWmWaUtaZUJiNRT8",
       "use": "sig",
       "alg": "EdDSA"
+    },
+    {
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "opUeDTUNFyB0tF5zvBLoOIw31U_oPDjavSOc-lomNXE",
+      "kid": "RYYKzp5wiG_MqMC5fW9tJwUCsGxgmGoD0l1mhfQjsmQ",
+      "use": "sig",
+      "alg": "EdDSA"
     }
   ]
 }
